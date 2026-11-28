@@ -296,6 +296,7 @@ private fun PreflightCard(pf: Preflight) {
         KeyValue("Stages", pf.stageNames.joinToString(" → "))
         pf.problems.forEach { Message(Severity.BAD, it) }
         pf.warnings.forEach { Message(Severity.WARN, it) }
+        pf.notes.forEach { Note(it) }
     }
 }
 
@@ -333,6 +334,20 @@ private fun Message(severity: Severity, text: String) {
         Text(if (severity == Severity.WARN) "!" else "✕", color = t.content, fontWeight = FontWeight.Bold,
             modifier = Modifier.width(16.dp))
         Text(text, color = t.content, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** Neutral explanation: nothing is wrong, the run just works a certain way. */
+@Composable
+private fun Note(text: String) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Text("i", color = cs.onSecondaryContainer, fontWeight = FontWeight.Bold, fontFamily = Mono,
+            modifier = Modifier.width(16.dp))
+        Text(text, color = cs.onSecondaryContainer, style = MaterialTheme.typography.bodySmall)
     }
 }
 

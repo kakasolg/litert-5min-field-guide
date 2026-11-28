@@ -31,9 +31,10 @@ object Report {
             if (hasRef) append(" ${fmt(x.cosineVsReference, 4)} |")
             appendLine(" ${fmt(x.pssDeltaMb)} | ${note.replace("|", "/")} |")
         }
-        if (pf.warnings.isNotEmpty()) {
+        if (pf.warnings.isNotEmpty() || pf.notes.isNotEmpty()) {
             appendLine()
-            pf.warnings.forEach { appendLine("> $it") }
+            pf.warnings.forEach { appendLine("> **Warning:** $it") }
+            pf.notes.forEach { appendLine("> $it") }
         }
     }
 
@@ -50,6 +51,7 @@ object Report {
         append("\"samples\":${pf.sampleCount},")
         append("\"settings\":{\"threads\":${r.config.threads},\"warmupRuns\":${r.config.warmupRuns},\"measureRuns\":${r.config.measureRuns}},")
         append("\"warnings\":[${pf.warnings.joinToString(",") { str(it) }}],")
+        append("\"notes\":[${pf.notes.joinToString(",") { str(it) }}],")
         append("\"results\":[")
         r.results.forEachIndexed { i, x ->
             if (i > 0) append(",")

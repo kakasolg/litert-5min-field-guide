@@ -68,7 +68,7 @@ data class ModelSpec(val signatureKey: String?, val inputs: List<TensorInfo>, va
     val comparedOutputs: List<TensorInfo> get() = outputs.filter { it.isFloat }
 }
 
-/** Everything known before any backend runs. [problems] block the run; [warnings] do not. */
+/** Everything known before any backend runs. [problems] block the run, [warnings] may affect the result, [notes] only explain. */
 data class Preflight(
     val modelFile: File,
     val isLiteRtLm: Boolean,
@@ -84,6 +84,7 @@ data class Preflight(
     val stageNames: List<String>,
     val problems: List<String>,
     val warnings: List<String>,
+    val notes: List<String> = emptyList(),
 ) {
     val canRun: Boolean get() = problems.isEmpty()
 }
@@ -230,6 +231,7 @@ class TruthProbeRunner(
     private fun prepare(modelFile: File, inputsNpz: File?, referenceNpz: File?, baselineModel: File?): Prepared {
         val problems = mutableListOf<String>()
         val warnings = mutableListOf<String>()
+        val notes = mutableListOf<String>()
         val isLiteRtLm = modelFile.name.endsWith(".litertlm", ignoreCase = true)
         val stageNames = stagesFor(isLiteRtLm).map { stageName(it, isLiteRtLm, baselineModel != null) }
         var baselineSpec: ModelSpec? = null
@@ -238,7 +240,7 @@ class TruthProbeRunner(
                    reference: List<List<FloatArray?>>?) = Prepared(
             Preflight(modelFile, isLiteRtLm, modelFile.length(), sha256(modelFile), spec, samples.size.coerceAtLeast(1),
                 source, refSource, baselineModel, baselineModel?.takeIf { it.isFile }?.let(::sha256),
-                stageNames, problems.toList(), warnings.toList()),
+                stageNames, problems.toList(), warnings.toList(), notes.toList()),
             baselineSpec, samples, reference,
         )
 
@@ -255,7 +257,7 @@ class TruthProbeRunner(
                 !baselineModel.isFile -> problems += "Baseline model not found: ${baselineModel.path}"
                 baselineModel.name.endsWith(".litertlm", ignoreCase = true) != isLiteRtLm ->
                     problems += "The baseline model must have the same format as the model (.tflite or .litertlm)."
-                else -> warnings += "The CPU stage runs the baseline model ${baselineModel.name}; " +
+                else -> notes += "The CPU stage runs the baseline model ${baselineModel.name}; " +
                     "GPU and NPU run ${modelFile.name}. Use this when the model itself cannot run on CPU."
             }
         }
@@ -264,7 +266,7 @@ class TruthProbeRunner(
             if (inputsNpz != null || referenceNpz != null) {
                 warnings += ".npz inputs and references apply to .tflite models only; this .litertlm run embeds the probe text."
             }
-            warnings += "LiteRT-LM embeds the text itself: the GPU FP32 stage is not available for .litertlm."
+            notes += "LiteRT-LM embeds the text itself: the GPU FP32 stage is not available for .litertlm."
             return result(null, listOf(emptyMap()), "text \"${config.text.take(60)}\"", null, null)
         }
 
