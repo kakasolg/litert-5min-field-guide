@@ -1,0 +1,17 @@
+Copyright (c) 2026 kakasolg
+
+The documentation in this repository (the Markdown files: README.md and every
+other *.md file) is licensed under the Creative Commons Attribution 4.0
+International License (CC BY 4.0).
+
+You are free to share and adapt it for any purpose, including commercially,
+as long as you give appropriate credit, provide a link to the license, and
+indicate if changes were made.
+
+Summary: https://creativecommons.org/licenses/by/4.0/
+Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+Everything else in this repository (source code and project files) is licensed
+under the MIT License; see LICENSE. The Gradle wrapper files
+(truth-probe/gradlew and truth-probe/gradle/wrapper/) are part of Gradle and
+remain under Gradle's own Apache License 2.0.

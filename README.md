@@ -205,3 +205,12 @@ val fullClient = client(ModelReleaseStage.STABLE,  ModelPreference.FULL) // 예:
 1. 업스트림 모노레포(`google-ai-edge/LiteRT`)를 SwiftPM 의존성으로 직접 추가하면, iOS와 무관한 Android/데스크톱 바이너리(`.so`, `.dylib`)의 Git LFS 체크아웃 때문에 **`error: Git LFS is not installed`** 또는 로컬 미러 체크아웃 실패([`LiteRT#8521`](https://github.com/google-ai-edge/LiteRT/issues/8521))가 발생합니다.
 2. 과거에는 LFS를 제거한 포크([`kakasolg/LiteRT`](https://github.com/kakasolg/LiteRT))로 우회해야 했으나, 이제는 공식 경량 패키지인 **[`google-ai-edge/LiteRT-Swift`](https://github.com/google-ai-edge/LiteRT-Swift)** (`from: "2.3.0"`)를 사용하면 XCFramework 릴리스 에셋만 깔끔하게 내려받습니다.
 3. Apple Core AI / Metal FP16 경로에서도 Gemma 3 계열 활성화 오버플로우로 인한 `NaN` 임베딩 이슈가 보고되므로, iOS 역시 배포 전 [Frame 03](#frame-03-침묵의-실패-방어-크래시-없이-0벡터와-nan을-뱉는-gpu)의 `--outputs` 참조 비교로 출력 무결성을 검증하세요.
+
+---
+
+## 라이선스
+
+- **코드:** `truth-probe/`의 소스 코드와 프로젝트 파일은 [MIT License](./LICENSE)입니다. 단 Gradle wrapper(`truth-probe/gradlew`, `truth-probe/gradle/wrapper/`)는 Gradle의 Apache License 2.0을 따릅니다.
+- **문서:** Markdown 파일(`README.md`, `ai-delegation/starter-prompts.md`, `truth-probe/README.md`)은 [CC BY 4.0](./LICENSE-docs)입니다.
+
+이 저장소는 개인 프로젝트이며 Google과 관련이 없고 Google의 검토나 승인을 받지 않았습니다. LiteRT, Gemma, Gemini, Pixel, Android는 Google LLC의 상표입니다.
