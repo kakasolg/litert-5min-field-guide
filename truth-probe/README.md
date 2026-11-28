@@ -17,9 +17,9 @@
 
 > 테스트 모델 다운로드/변환 및 Android Studio Gradle 빌드 세팅이 필요하다면 [AI 위임 프롬프트 모음](../ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)을 사용하세요.
 
-## 📊 실측 리포트 예시 (Pixel 10 Pro XL, Android 17 / API 37)
+## 📊 실측 리포트 비교 (`embeddinggemma-300M_seq256_mixed-precision.tflite`, LiteRT `2.3.2`)
 
-* **Model:** `embeddinggemma-300M_seq256_mixed-precision.tflite` (LiteRT `2.3.2` + `litert-gpu:2.3.2`)
+### 1) Google Pixel 10 Pro XL (Tensor G5 / PowerVR, Android 17 / API 37)
 
 | Backend | Status | Init (ms) | p50 (ms) | L2 Norm | Cos vs CPU | PSS Δ (MB) | Note |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -28,7 +28,16 @@
 | GPU (FP32 Enforced) | **SLOWER_THAN_CPU** | 1773.2 | **267.0** | 1.0000 | 0.9965 | 500.3 | **0.33x vs CPU** |
 | NPU (Explicit) | **SLOWER_THAN_CPU** | 237.8 | 172.9 | 1.0000 | 1.0000 | -590.6 | 0.52x vs CPU |
 
-* **실측 포인트:**
-  * `GPU (Default/FP16)`는 예외 없이 `L2 Norm 0.0000` (`SILENT_ZERO`)을 출력하며, `GPU (FP32 Enforced)`는 정밀도를 복구(`Cos 0.9965`)하지만 4스레드 CPU보다 3배 느립니다(`0.33x`).
-  * `NPU (Explicit)`는 Logcat에 `NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound`가 찍히고도 예외 없이 기본 XNNPACK CPU로 조용히 폴백(`172.9 ms`)했습니다.
-  * OpenCL GPU의 `model.run()`은 비동기 enqueue(~0.2 ms)만 수행하므로, `TruthProbeRunner.kt`는 `outputBuffers[0].readFloat()` 호스트 동기화까지 타이머 루프에 포함해 실제 지연시간을 계측합니다.
+### 2) Galaxy Z Fold4 (`SM-F936U1`, Snapdragon 8+ Gen 1 / Adreno 730, Android 16 / API 36)
+
+| Backend | Status | Init (ms) | p50 (ms) | L2 Norm | Cos vs CPU | PSS Δ (MB) | Note |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| CPU (4T) | **BASE** | 283.8 | **105.6** | 1.0000 | 1.0000 | 88.6 | |
+| GPU (Default/FP16) | **NAN_INF** | 3764.4 | 82.5 | **-** | **-** | 910.4 | 1.28x vs CPU |
+| GPU (FP32 Enforced) | **SLOWER_THAN_CPU** | 3356.0 | **133.6** | 1.0000 | 0.9965 | 1236.9 | **0.79x vs CPU** |
+| NPU (Explicit) | **SLOWER_THAN_CPU** | 262.4 | 227.2 | 1.0000 | 1.0000 | 70.0 | 0.46x vs CPU |
+
+### 양대 칩셋 핵심 요약
+* **GPU 침묵 실패 패턴 분기:** 기본 GPU(FP16)는 크래시 없이 PowerVR에서 **`SILENT_ZERO` (`L2 0.0000`)**, Adreno 730에서 **`NAN_INF` (`82.5 ms`로 빨라 보이지만 출력 전원 `NaN`)**으로 붕괴합니다.
+* **GPU FP32 정밀도 복구 시 속도 역전 & 메모리 폭증:** `FP32` 강제 시 정밀도는 복구(`Cos 0.9965`)되지만 4스레드 CPU 대비 Pixel **`0.33x` (`267.0 ms`, +500.3 MB)**, Fold4 **`0.79x` (`133.6 ms`, +1,236.9 MB)**로 양쪽 모두 느려집니다.
+* **NPU Explicit 조용한 CPU 폴백:** 양 기기 모두 `kLiteRtStatusErrorNotFound` 경고 후 예외 없이 기본 XNNPACK CPU(`172.9 ms` / `227.2 ms`, `0.46x~0.52x`)로 조용히 폴백하며, OpenCL GPU 타이밍은 `readFloat()` 동기화까지 포함해 계측합니다.
