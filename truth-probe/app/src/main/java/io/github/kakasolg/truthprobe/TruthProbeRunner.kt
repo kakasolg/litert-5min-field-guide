@@ -174,14 +174,20 @@ class TruthProbeRunner(
                     }
                 }
 
-                repeat(warmupRuns) { model.run(inputBuffers, outputBuffers) }
+                repeat(warmupRuns) {
+                    model.run(inputBuffers, outputBuffers)
+                    outputBuffers[0].readFloat()
+                }
+                lateinit var vector: FloatArray
                 val latencies = DoubleArray(measureRuns) {
                     val t0 = System.nanoTime()
                     model.run(inputBuffers, outputBuffers)
+                    // Force host sync: OpenCL GPU run() enqueues asynchronously (~0.2 ms)
+                    // and only waits for completion when readFloat() maps the output buffer.
+                    vector = outputBuffers[0].readFloat()
                     (System.nanoTime() - t0) / 1e6
                 }
                 val p50Ms = median(latencies)
-                val vector = outputBuffers[0].readFloat()
                 val pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0
 
                 if (isBase) {
