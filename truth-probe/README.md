@@ -35,28 +35,29 @@
 
 ## 📊 실측 리포트 비교 (`embeddinggemma-300M_seq256_mixed-precision.tflite`, LiteRT `2.3.2`)
 
-> 아래 두 표는 판정 규칙을 고치기 전 코드(`620a4cb`)로 잰 값입니다. 지금 코드로 다시 돌리면 `NPU (Explicit)` 행은 출력이 CPU와 같은 한 `CPU_FALLBACK_SUSPECTED`로 나올 것으로 예상하지만, 아직 기기에서 다시 돌려 보지 않았습니다. Pixel NPU 행의 `PSS Δ -590.6`은 앞 GPU 단계가 메모리를 늦게 반납한 영향으로 보입니다.
+> 아래 두 표는 지금 판정 규칙(`2e0c250`)으로 2026-11-27에 잰 값입니다. 각 단계는 워밍업 1회 뒤 5회를 재어 중앙값을 씁니다. 판정 규칙을 고치기 전 코드(`620a4cb`)로 잰 값과는 지연시간이 몇 % 안에서 같았고, 달라진 것은 `NPU (Explicit)` 행의 Status(`SLOWER_THAN_CPU` → `CPU_FALLBACK_SUSPECTED`)뿐입니다.
 
 ### 1) Google Pixel 10 Pro XL (Tensor G5 / PowerVR, Android 17 / API 37)
 
 | Backend | Status | Init (ms) | p50 (ms) | L2 Norm | Cos vs CPU | PSS Δ (MB) | Note |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| CPU (4T) | **BASE** | 289.9 | **89.2** | 1.0000 | 1.0000 | 148.6 | |
-| GPU (Default/FP16) | **SILENT_ZERO** | 1528.4 | 147.0 | **0.0000** | **0.0000** | 687.6 | 0.61x vs CPU |
-| GPU (FP32 Enforced) | **SLOWER_THAN_CPU** | 1773.2 | **267.0** | 1.0000 | 0.9965 | 500.3 | **0.33x vs CPU** |
-| NPU (Explicit) | **SLOWER_THAN_CPU** | 237.8 | 172.9 | 1.0000 | 1.0000 | -590.6 | 0.52x vs CPU |
+| CPU (4T) | **BASE** | 226.9 | **85.7** | 1.0000 | 1.0000 | 146.7 | |
+| GPU (Default/FP16) | **SILENT_ZERO** | 1581.0 | 149.3 | **0.0000** | **0.0000** | 687.7 | 0.57x vs CPU |
+| GPU (FP32 Enforced) | **SLOWER_THAN_CPU** | 1715.0 | **269.4** | 1.0000 | 0.9965 | 502.1 | **0.32x vs CPU** |
+| NPU (Explicit) | **CPU_FALLBACK_SUSPECTED** | 296.6 | 173.3 | 1.0000 | 1.0000 | -589.1 | 0.49x vs CPU; output identical to CPU; PSS Δ<0 |
 
 ### 2) Galaxy Z Fold4 (`SM-F936U1`, Snapdragon 8+ Gen 1 / Adreno 730, Android 16 / API 36)
 
 | Backend | Status | Init (ms) | p50 (ms) | L2 Norm | Cos vs CPU | PSS Δ (MB) | Note |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| CPU (4T) | **BASE** | 283.8 | **105.6** | 1.0000 | 1.0000 | 88.6 | |
-| GPU (Default/FP16) | **NAN_INF** | 3764.4 | 82.5 | **-** | **-** | 910.4 | 1.28x vs CPU |
-| GPU (FP32 Enforced) | **SLOWER_THAN_CPU** | 3356.0 | **133.6** | 1.0000 | 0.9965 | 1236.9 | **0.79x vs CPU** |
-| NPU (Explicit) | **SLOWER_THAN_CPU** | 262.4 | 227.2 | 1.0000 | 1.0000 | 70.0 | 0.46x vs CPU |
+| CPU (4T) | **BASE** | 287.2 | **102.5** | 1.0000 | 1.0000 | 88.0 | |
+| GPU (Default/FP16) | **NAN_INF** | 3262.9 | 80.8 | **-** | **-** | 911.6 | 1.27x vs CPU |
+| GPU (FP32 Enforced) | **SLOWER_THAN_CPU** | 3336.8 | **132.8** | 1.0000 | 0.9965 | 1237.7 | **0.77x vs CPU** |
+| NPU (Explicit) | **CPU_FALLBACK_SUSPECTED** | 269.1 | 226.5 | 1.0000 | 1.0000 | 58.0 | 0.45x vs CPU; output identical to CPU |
 
 ### 양대 칩셋 핵심 요약
-* **GPU 침묵 실패 패턴 분기:** 기본 GPU(FP16)는 크래시 없이 PowerVR에서 **`SILENT_ZERO` (`L2 0.0000`)**, Adreno 730에서 **`NAN_INF` (`82.5 ms`로 빨라 보이지만 출력 전원 `NaN`)**으로 붕괴합니다.
-* **GPU FP32 정밀도 복구 시 속도 역전 & 메모리 폭증:** `FP32` 강제 시 정밀도는 복구(`Cos 0.9965`)되지만 4스레드 CPU 대비 Pixel **`0.33x` (`267.0 ms`, +500.3 MB)**, Fold4 **`0.79x` (`133.6 ms`, +1,236.9 MB)**로 양쪽 모두 느려집니다.
-* **NPU Explicit는 CPU 폴백으로 보임:** 양 기기 모두 예외 없이 끝났지만 출력이 CPU와 같고(`Cos 1.0000`) 더 느렸습니다(`172.9 ms` / `227.2 ms`, `0.46x~0.52x`). 실행 당시 Logcat에 `kLiteRtStatusErrorNotFound` 경고가 있었다고 기록했지만 로그 원문은 이 저장소에 없습니다. 이 앱에는 Google Tensor용 NPU 런타임(`litert-npu-runtime-google-tensor`)만 들어 있어서, Fold4(Snapdragon)에서는 처음부터 NPU를 쓸 수 없는 구성입니다.
+* **GPU 침묵 실패 패턴 분기:** 기본 GPU(FP16)는 크래시 없이 PowerVR에서 **`SILENT_ZERO` (`L2 0.0000`)**, Adreno 730에서 **`NAN_INF` (`80.8 ms`로 빨라 보이지만 출력 전원 `NaN`)**으로 붕괴합니다.
+* **GPU FP32 정밀도 복구 시 속도 역전 & 메모리 폭증:** `FP32` 강제 시 정밀도는 복구(`Cos 0.9965`)되지만 4스레드 CPU 대비 Pixel **`0.32x` (`269.4 ms`, +502.1 MB)**, Fold4 **`0.77x` (`132.8 ms`, +1,237.7 MB)**로 양쪽 모두 느려집니다.
+* **NPU Explicit는 CPU 폴백으로 보임:** 양 기기 모두 예외 없이 끝났지만 출력이 CPU와 같아(`Cos 1.0000`, 원소별 차이 `1e-6` 이내) `CPU_FALLBACK_SUSPECTED`로 판정됐고, 더 느렸습니다(`173.3 ms` / `226.5 ms`, `0.45x~0.49x`). Fold4는 같은 실행의 Logcat에 `[npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.` 경고가 남아 폴백이 로그로도 확인됩니다. Pixel은 로그를 읽을 때 버퍼가 이미 밀려 해당 줄을 확인하지 못했습니다. 이 앱에는 Google Tensor용 NPU 런타임(`litert-npu-runtime-google-tensor`)만 들어 있어서, Fold4(Snapdragon)에서는 처음부터 NPU를 쓸 수 없는 구성입니다.
+* Pixel NPU 행의 `PSS Δ -589.1`은 앞 GPU 단계가 메모리를 늦게 반납한 영향으로 보입니다(같은 프로세스에서 순차 측정).
 * OpenCL GPU 타이밍은 `readFloat()` 동기화까지 포함해 계측합니다.

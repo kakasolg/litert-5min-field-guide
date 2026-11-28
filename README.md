@@ -33,9 +33,9 @@
 * 실제로 어느 하드웨어에서 돌았는지는 LiteRT API가 알려 주지 않습니다. 그래서 NPU 출력이 CPU 기준선과 소수점 반올림 수준까지 같으면 `CPU_FALLBACK_SUSPECTED`로 표시하고, 최종 확인은 Logcat에 맡깁니다.
 * [`TruthProbeRunner.kt`](./truth-probe/app/src/main/java/io/github/kakasolg/truthprobe/TruthProbeRunner.kt)가 `Init`, `p50`, `L2 Norm`, `Cosine vs CPU`, `PSS Δ`를 자동 판정하고, [`MainActivity.kt`](./truth-probe/app/src/main/java/io/github/kakasolg/truthprobe/MainActivity.kt)에서 GitHub Issue용 Markdown 표 복사 및 `adb shell am start ... --ez auto_run true` CLI 자동화를 지원합니다.
 * **양대 칩셋 실측 요약** (`embeddinggemma-300M` seq256, LiteRT `2.3.2`):
-  * **Pixel 10 Pro XL (Tensor G5 / PowerVR):** `CPU 4T` **89.2 ms** vs `GPU FP16` **SILENT_ZERO** (`L2 0.0000`) vs `GPU FP32` **267.0 ms** (`0.33x`)
-  * **Galaxy Z Fold4 (Snapdragon 8+ Gen 1 / Adreno 730):** `CPU 4T` **105.6 ms** vs `GPU FP16` **NAN_INF** (`82.5 ms`, 출력 `NaN`) vs `GPU FP32` **133.6 ms** (`0.79x`, PSS `+1,236.9 MB`)
-  * 두 기기 모두 `GPU FP32`에서 속도가 역전됩니다. `NPU Explicit`는 예외 없이 끝났지만 출력이 CPU와 같고(`Cos 1.0000`) 더 느려서 CPU로 폴백한 것으로 보입니다(이 앱에는 Google Tensor용 NPU 런타임만 들어 있어 Fold4에서는 NPU를 쓸 수 없는 구성입니다) → [전체 비교표 보기](./truth-probe/README.md#-실측-리포트-비교-embeddinggemma-300m_seq256_mixed-precisiontflite-litert-232)
+  * **Pixel 10 Pro XL (Tensor G5 / PowerVR):** `CPU 4T` **85.7 ms** vs `GPU FP16` **SILENT_ZERO** (`L2 0.0000`) vs `GPU FP32` **269.4 ms** (`0.32x`)
+  * **Galaxy Z Fold4 (Snapdragon 8+ Gen 1 / Adreno 730):** `CPU 4T` **102.5 ms** vs `GPU FP16` **NAN_INF** (`80.8 ms`, 출력 `NaN`) vs `GPU FP32` **132.8 ms** (`0.77x`, PSS `+1,237.7 MB`)
+  * 두 기기 모두 `GPU FP32`에서 속도가 역전됩니다. `NPU Explicit`는 예외 없이 끝났지만 출력이 CPU와 같고(`Cos 1.0000`) 더 느려서 `CPU_FALLBACK_SUSPECTED`로 판정됐습니다. Fold4는 Logcat의 `kLiteRtStatusErrorNotFound` 경고로 폴백이 확인됩니다(이 앱에는 Google Tensor용 NPU 런타임만 들어 있어 Fold4에서는 NPU를 쓸 수 없는 구성입니다) → [전체 비교표 보기](./truth-probe/README.md#-실측-리포트-비교-embeddinggemma-300m_seq256_mixed-precisiontflite-litert-232)
 * 모델 파일은 포함하지 않습니다. `adb push your_model.tflite /data/local/tmp/model.tflite`로 넣고 바로 실행하세요([모델 준비 AI 위임 프롬프트](./ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)).
 
 ---
@@ -150,7 +150,7 @@ report = verify_output_files("reference.npz", "device_outputs.npz", min_cosine_s
 
 ### 4) 실전 병목 & 함정 경고
 * **GPU 벤더별 침묵 실패 실측:** EmbeddingGemma 양자화 모델에 기본 GPU Delegate를 쓰면 **PowerVR(Tensor G5)은 `norm 0.0000` (전원 0벡터)**, **Adreno 730(Snapdragon 8+ Gen 1)은 `23,040 / 23,040` 전원 `NaN`**을 예외 없이 출력합니다.
-* **FP32 강제 시 속도 역전의 함정:** FP32를 강제하면 정밀도는 복구되지만(CPU 대비 Cosine: 원본 저장소 PowerVR `0.9991`·Adreno `0.9988~0.9993`, truth-probe 합성 입력 `0.9965`), 4스레드 `CompiledModel` CPU와 비교하면 **PowerVR·Adreno 양쪽 모두 GPU FP32가 오히려 더 느렸습니다**(truth-probe: Pixel 10 Pro XL `0.33x`, Fold4 `0.79x` / 원본 저장소 Fold4 `0.73~0.80x`). 느린 1스레드 `Interpreter`를 기준선으로 삼으면 GPU가 빠르다는 착시에 빠집니다. 실제로 원본 저장소는 처음에 Adreno GPU FP32가 `1.53x` 빠르다고 적었다가, 4스레드 CPU로 다시 재고 정정했습니다.
+* **FP32 강제 시 속도 역전의 함정:** FP32를 강제하면 정밀도는 복구되지만(CPU 대비 Cosine: 원본 저장소 PowerVR `0.9991`·Adreno `0.9988~0.9993`, truth-probe 합성 입력 `0.9965`), 4스레드 `CompiledModel` CPU와 비교하면 **PowerVR·Adreno 양쪽 모두 GPU FP32가 오히려 더 느렸습니다**(truth-probe: Pixel 10 Pro XL `0.32x`, Fold4 `0.77x` / 원본 저장소 Fold4 `0.73~0.80x`). 느린 1스레드 `Interpreter`를 기준선으로 삼으면 GPU가 빠르다는 착시에 빠집니다. 실제로 원본 저장소는 처음에 Adreno GPU FP32가 `1.53x` 빠르다고 적었다가, 4스레드 CPU로 다시 재고 정정했습니다.
 * 🔬 **자동 검증 도구 리포지토리:** 👉 [`kakasolg/litert-precision-guard`](https://github.com/kakasolg/litert-precision-guard) *(양자화 모델 GPU Delegate의 Zero-vector / NaN / Reference mismatch 자동 탐지 CLI & Python 도구)*
 
 ### 5) 탐색 유도 키워드 (AI 위임)
