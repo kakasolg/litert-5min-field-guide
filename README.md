@@ -1,0 +1,192 @@
+# ⚡ LiteRT 5-Minute Field Guide
+
+> **이 리포지토리에는 설치법, Gradle/Xcode 세팅, 모델 변환 명령어, 기본 API 문법이 없습니다.**  
+> 요즘 AI에게 물어보면 10초 만에 나오는 기초 설명은 과감히 생략하고, **실제 기기에 올렸을 때만 터지는 현장 병목·침묵의 실패(Silent Failure)·아키텍처 선택 기준**만 5분 프레임으로 압축했습니다.  
+> 기초 보일러플레이트가 필요하다면 [LiteRT 공식 문서](https://ai.google.dev/edge/litert) 또는 [AI 위임 프롬프트 모음](./ai-delegation/starter-prompts.md)을 먼저 사용하세요.
+
+---
+
+## LiteRT란? (딱 3줄)
+
+**LiteRT**(구 TensorFlow Lite)는 클라우드 서버의 AI 모델을 스마트폰·엣지 기기 안에서 오프라인으로 실행하는 온디바이스 추론 엔진입니다.  
+레스토랑 주방(클라우드 GPU)에서 요리해 배달받는 대신, **내 손안의 휴대용 버너(CPU/GPU/NPU)에 밀키트(`.tflite`/`.litertlm`)를 올려 즉석 조리하는 구조**입니다.  
+네트워크 지연과 API 비용을 0으로 줄이는 대신, **기기마다 다른 화력(하드웨어)과 냄비 크기(메모리)를 직접 통제해야 하는 현장 싸움**이 시작됩니다.
+
+---
+
+## 🧭 1분 의사결정 치트시트 (Decision Matrix)
+
+실기기에 모델을 올리기 전, 아래 4가지 질문에 먼저 답하세요.
+
+| 현장 상황 / 증상 | 흔한 착각 (함정) | 실전 선택 기준 (Action) | 상세 프레임 |
+| :--- | :--- | :--- | :---: |
+| **가속기(Delegate) 선택** | "NPU/GPU 켜면 무조건 빠르다" | 요청 성공 ≠ NPU 실행. 자동 폴백을 끄고 실측한 뒤 모델별로 고정 | [Frame 01](#frame-01-하드웨어-경로-라우팅-npu를-요청했다고-npu에서-도는-게-아니다) |
+| **텍스트 임베딩 지연 튜닝** | "`Interpreter`에 스레드 4개 주면 빠르겠지" | `CompiledModel` + `CpuOptions` 전환 & 시퀀스 길이 `64`/`256` 고정 | [Frame 02](#frame-02-고정-시퀀스--엔진-선택-스레드-4개-줬는데-왜-1코어만-돌지) |
+| **양자화 모델 GPU 가속** | "크래시 안 나고 값 나왔으니 정상" | 기본 FP16 GPU는 `0벡터`/`NaN` 침묵 실패 발생. CI에서 CPU/원본과 차등 검증 | [Frame 03](#frame-03-침묵의-실패-방어-크래시-없이-0벡터와-nan을-뱉는-gpu) |
+| **멀티 모델(Gemini Nano) 교차 호출** | "빠른 모델·고품질 모델 클라이언트 2개 띄워놓고 번갈아 쓰자" | 서로 다른 베이스 모델 교차 호출 시 5~9배 리로드 지연. 모델별 배치 처리 필수 | [Frame 04](#frame-04-멀티-모델-스위칭의-늪-클라이언트-2개-번갈아-부르니-59배-지연) |
+
+---
+
+## Frame 01. 하드웨어 경로 라우팅: "NPU를 요청했다고 NPU에서 도는 게 아니다"
+
+### 1) 기존 방식의 한계
+많은 팀이 *"NPU → GPU → CPU 자동 폴백"*을 걸어두고 앱이 잘 돌면 NPU가 작동했다고 믿습니다. 하지만 LiteRT-LM의 공개 응답 API(`EmbeddingResponse`)는 **실제 연산이 어느 하드웨어에서 실행됐는지 반환하지 않습니다.** 자동 폴백 뒤에 숨은 초기화 실패 때문에 실제로는 CPU에서 돌고 있어도 알아채지 못합니다.
+
+### 2) 멘탈 모델: 택배 "새벽배송 요청" 메모
+주문서에 *"새벽배송 부탁합니다"*(`Backend.NPU`)라고 적고 자동 대체 옵션을 켜두면, 물류 센터에 새벽배송 기사(NPU 디스패치 라이브러리)가 없을 때 조용히 일반 택배(CPU)로 바뀝니다. **수령인은 박스가 도착했으니(예외 없음) 새벽배송으로 온 줄 착각**합니다.
+
+### 3) 최소 실행 코드 (MVP: LiteRT-LM `EmbeddingEngine` 명시적 백엔드 요청)
+*출처: [`kakasolg/pixel-litert-embedding-example` — `ProbeRunner.kt`](https://github.com/kakasolg/pixel-litert-embedding-example/blob/main/app/src/main/java/fyi/moko/litertembedprobe/ProbeRunner.kt)*
+
+```kotlin
+// 자동 폴백을 끄고 요청한 백엔드 그대로 초기화 실패 여부를 확인한다.
+val requestedBackend = when (backend) {
+    ProbeBackend.CPU -> Backend.CPU()
+    ProbeBackend.NPU -> Backend.NPU(nativeLibraryDir = nativeLibraryDir)
+}
+val config = EmbeddingEngineConfig(
+    modelPath = modelFile.absolutePath,
+    backend = requestedBackend,
+    visionBackend = requestedBackend,
+    cacheDir = cacheDir.absolutePath,
+    maxInputLength = 256,
+)
+val engine = EmbeddingEngine(config).apply { initialize() }
+val textVec = engine.computeEmbedding(listOf(InputData.Text(sentText))).embedding
+val imgVec  = engine.computeEmbedding(listOf(InputData.Image(imageBytes))).embedding
+```
+
+### 4) 실전 병목 & 함정 경고
+* **패키징 조건 누락 시 조용한 실패:** Pixel Tensor NPU를 타려면 `Backend.NPU(nativeLibraryDir = applicationInfo.nativeLibraryDir)` 전달뿐 아니라 `abiFilters("arm64-v8a")`, `useLegacyPackaging = true`, 매니페스트의 `libedgetpu_*.so` (`uses-native-library`) 선언까지 맞아야 합니다.
+* **요청 백엔드 ≠ 실제 실행 백엔드:** 프로브/진단 단계에서는 **절대 자동 CPU 재시도를 넣지 말고**, 실패 예외 클래스와 Logcat 마커를 분리 기록하세요.
+* 🔬 **실기기 검증 리포지토리:** 👉 [`kakasolg/pixel-litert-embedding-example`](https://github.com/kakasolg/pixel-litert-embedding-example) *(Pixel 10 Pro XL Tensor G5에서 CPU vs NPU 실행 경로 및 이미지·텍스트 임베딩 검증)*
+
+### 5) 탐색 유도 키워드 (AI 위임)
+* **세팅 위임:** `"Android Kotlin litertlm-android Gradle setup and uses-native-library manifest for Google Tensor NPU"`
+* **심화 키워드:** `LiteRT-LM EmbeddingEngine vs LlmInference`, `Google Tensor NPU dispatch AAR`, `Android useLegacyPackaging nativeLibraryDir`
+
+---
+
+## Frame 02. 고정 시퀀스 & 엔진 선택: "스레드 4개 줬는데 왜 1코어만 돌지?"
+
+### 1) 기존 방식의 한계
+임베딩 모델(`.tflite`)을 기본 긴 컨텍스트(예: 2048 토큰) 그대로 올리거나 고전 `Interpreter` API에 `setNumThreads(4)`를 주고 끝내는 경우가 많습니다. 실기기 측정 결과, Android `Interpreter` 바인딩은 **스레드를 4개로 설정해도 실제로는 코어 1개(~0.92코어)만 쓰는 병목**이 발생하며, 짧은 문장에 긴 패딩을 먹이면 지연시간이 기하급수적으로 낭비됩니다.
+
+### 2) 멘탈 모델: 1인용 김밥에 대형 뷔페 접시 쓰기
+짧은 영수증 텍스트(40토큰)를 2048토큰짜리 입력 틀에 넣는 것은 **김밥 한 줄을 20인용 뷔페 접시에 담아 설거지하는 것**과 같습니다. 접시 크기를 `64`/`256` 토큰으로 딱 맞게 줄이고, 설거지 인원도 실제로 4명이 같이 붙는 주방(`CompiledModel` + `CpuOptions`)으로 바꿔야 합니다.
+
+### 3) 최소 실행 코드 (MVP: `Interpreter` 시그니처 확인 후 `CompiledModel` CPU 4스레드 전환)
+*출처: [`kakasolg/embeddinggemma-litert-short-seq` — `EmbeddingGemmaEmbedder.kt`](https://github.com/kakasolg/embeddinggemma-litert-short-seq/blob/main/android/app/src/main/java/io/github/kakasolg/phototextsearch/EmbeddingGemmaEmbedder.kt)*
+
+```kotlin
+// 1) 시그니처 검사용 Interpreter를 반드시 먼저 닫는다 (동시 로드 시 PSS +366MB 스파이크 방지)
+itp.close()
+
+// 2) LiteRT 2.x CompiledModel + CpuOptions로 실제 멀티스레드 CPU 가속 활성화
+val compiled = CompiledModel.create(
+    modelFile.absolutePath,
+    CompiledModel.Options(Accelerator.CPU).apply {
+        cpuOptions = CompiledModel.CpuOptions(numThreads, null, null)
+    },
+)
+val inputBuffers = compiled.createInputBuffers()
+val outputBuffers = compiled.createOutputBuffers()
+```
+
+### 4) 실전 병목 & 함정 경고
+* **고전 `Interpreter`의 1코어 함정:** `CompiledModel` + `CpuOptions(4)`로 전환하면 비트 단위로 동일한 벡터(최대 차이 `3e-8`)를 내면서 **Pixel / Fold4에서 1.3~1.8배 더 빠릅니다.**
+* **동시 로드 메모리 스파이크:** 시그니처 확인용 `Interpreter`를 닫지 않고 `CompiledModel`을 생성하면 직후 PSS 메모리가 `+242MB` → **`+366MB`**로 치솟습니다.
+* **체크포인트별 텐서 이름 뭉개짐:** 변환기(`litert-torch`)가 입력 텐서 이름을 `serving_default_args_0`처럼 덮어쓰는 경우가 흔하므로, 하드코딩 대신 첫 실행 시 텐서 시그니처를 읽어 매핑하세요.
+* 🔬 **실기기 벤치마크 리포지토리:** 👉 [`kakasolg/embeddinggemma-litert-short-seq`](https://github.com/kakasolg/embeddinggemma-litert-short-seq) *(64/256 고정 토큰 빌드로 Pixel에서 ~30 ms/text, 원본 대비 코사인 유사도 0.9985 달성)*
+
+### 5) 탐색 유도 키워드 (AI 위임)
+* **세팅 위임:** `"Android Kotlin LiteRT 2.x CompiledModel TensorBuffer read write int32 float32 boilerplate"`
+* **심화 키워드:** `LiteRT Interpreter vs CompiledModel XNNPACK threading`, `EmbeddingGemma fixed sequence length export`, `litert-torch serving_default_args`
+
+---
+
+## Frame 03. 침묵의 실패 방어: "크래시 없이 0벡터와 NaN을 뱉는 GPU"
+
+### 1) 기존 방식의 한계
+양자화(INT8/Mixed) `.tflite` 모델에 GPU Delegate를 붙였을 때 앱이 안 죽고 `[1, 768]` 배열이 반환되면 통과로 간주합니다. 하지만 현장에서는 **예외가 단 하나도 발생하지 않으면서 출력 전체가 `0.0`이거나 `NaN`으로 오염되는 Silent Failure**가 GPU 벤더별로 다르게 터집니다.
+
+### 2) 멘탈 모델: 영수증 잉크가 다 떨어진 카드 단말기
+단말기가 "결제 완료!" 소리를 내며 종이(출력 텐서)를 뽑아줬는데, **정작 종이를 보니 백지(`0.0000`)이거나 깨진 문자(`NaN`)**인 상황입니다. 에러 코드가 없으므로 검색 품질이 0%로 떨어질 때까지 아무도 모릅니다.
+
+### 3) 최소 실행 코드 (MVP: CPU vs GPU vs GPU-FP32 및 원본 참조 차등 검증)
+*출처: [`kakasolg/litert-precision-guard` — `verifier.py` / CLI](https://github.com/kakasolg/litert-precision-guard/blob/main/litert_precision_guard/verifier.py)*
+
+```bash
+# 1) CPU(XNNPACK) 기준선 vs 기본 GPU(FP16/Mixed) vs FP32 강제 GPU 자동 대조
+litert-precision-guard path/to/model.tflite
+
+# 2) CPU 자체 변환 오류까지 잡기 위해 원본 PyTorch 출력(.npz)과 차등 검증
+litert-precision-guard model.tflite --inputs inputs.npz --reference reference.npz
+```
+
+```python
+# Python API로 CI 게이트 구성 시 (verifier.py 실제 정의)
+DEFAULT_BACKENDS = [
+    BackendConfig(name="cpu",      accelerator="cpu", enforce_f32=False, description="CPU Baseline (XNNPACK)"),
+    BackendConfig(name="gpu",      accelerator="gpu", enforce_f32=False, description="GPU Default (FP16 / Mixed)"),
+    BackendConfig(name="gpu-fp32", accelerator="gpu", enforce_f32=True,  description="GPU FP32 Enforced"),
+]
+# Silent Zero (norm < 1e-4), NaN/Inf, REFERENCE_MISMATCH(cosine < 0.99) 자동 탐지
+report = verify_output_files("reference.npz", "device_outputs.npz", min_cosine_similarity=0.99)
+```
+
+### 4) 실전 병목 & 함정 경고
+* **GPU 벤더별 침묵 실패 실측:** EmbeddingGemma 양자화 모델에 기본 GPU Delegate를 쓰면 **PowerVR(Tensor G5)은 `norm 0.0000` (전원 0벡터)**, **Adreno 730(Snapdragon 8+ Gen 1)은 `23,040 / 23,040` 전원 `NaN`**을 예외 없이 출력합니다.
+* **FP32 강제 시 속도 역전의 함정:** `enforce_f32=True`로 정밀도는 복구되지만(Cosine `0.9988~0.9993`), 4스레드 `CompiledModel` CPU와 비교하면 **PowerVR·Adreno 양쪽 모두 GPU FP32가 오히려 더 느렸습니다(0.56x ~ 0.80x).** 느린 1스레드 `Interpreter`를 기준선으로 삼으면 GPU가 빠르다는 착시에 빠집니다.
+* 🔬 **자동 검증 도구 리포지토리:** 👉 [`kakasolg/litert-precision-guard`](https://github.com/kakasolg/litert-precision-guard) *(양자화 모델 GPU Delegate의 Zero-vector / NaN / Reference mismatch 자동 탐지 CLI & Python 도구)*
+
+### 5) 탐색 유도 키워드 (AI 위임)
+* **세팅 위임:** `"Save PyTorch model inputs and outputs as numpy .npz for LiteRT differential testing"`
+* **심화 키워드:** `LiteRT GPU Delegate FP16 overflow Gemma activations`, `enforce_f32 GPU vs XNNPACK 4 threads`, `silent zero vector quantized delegate`
+
+---
+
+## Frame 04. 멀티 모델 스위칭의 늪: "클라이언트 2개 번갈아 부르니 5~9배 지연"
+
+### 1) 기존 방식의 한계
+온디바이스 생성형 AI(ML Kit GenAI / AICore Gemini Nano)를 쓸 때 *"가벼운 작업은 `FAST`, 무거운 작업은 `FULL`"* 전략으로 두 개의 `GenerativeModel` 클라이언트를 띄워두고 번갈아 호출합니다. 클라이언트를 미리 생성해 뒀으니 빠를 것 같지만, **호출당 지연시간이 ~1초에서 5~9초로 폭증**합니다.
+
+### 2) 멘탈 모델: 주방 화구가 1개뿐인 식당
+손님이 *"짜장면(`nano-v4-fast`) 하나, 스테이크(`nano-v3`) 하나, 다시 짜장면 하나"*를 번갈아 주문합니다. 주방에 화구(AICore 상주 메모리 슬롯)가 1개뿐이라 **매 주문마다 중식 웍을 치우고 프라이팬을 새로 달구는 시간(모델 언로드 + 리로드)**이 요리 시간의 5~9배를 잡아먹습니다.
+
+### 3) 최소 실행 코드 (MVP: 서로 다른 베이스 모델로 해석되는 듀얼 클라이언트 재현)
+*출처: [`kakasolg/mlkit-genai-model-switch-slowdown` — `MainActivity.kt`](https://github.com/kakasolg/mlkit-genai-model-switch-slowdown/blob/master/app/src/main/java/dev/kakasolg/aicoredualclientrepro/MainActivity.kt)*
+
+```kotlin
+private fun client(stage: Int, pref: Int): GenerativeModel =
+    Generation.getClient(
+        generationConfig {
+            modelConfig = modelConfig {
+                releaseStage = stage
+                preference = pref
+            }
+        },
+    )
+
+// ⚠️ 함정 트리거: getBaseModelName()이 다른 두 모델을 번갈아 호출하면 매 호출마다 리로드 발생
+val fastClient = client(ModelReleaseStage.PREVIEW, ModelPreference.FAST) // 예: nano-v4-fast
+val fullClient = client(ModelReleaseStage.STABLE,  ModelPreference.FULL) // 예: nano-v3
+// A -> B -> A -> B 교차 호출 시: 단일 클라이언트 ~991ms -> 교차 호출 4,967~8,867ms (5~9x 지연)
+```
+
+### 4) 실전 병목 & 함정 경고
+* **진짜 트리거는 클라이언트 개수가 아니다:** 같은 베이스 모델을 가리키는 클라이언트 2개(~1007ms)나 샘플링 파라미터(`temperature`, `maxOutputTokens`)만 다른 호출(~994ms)은 느려지지 않습니다. 오직 **`getBaseModelName()`이 다른 베이스 모델 간 교차 호출**에서만 5~9배 지연이 터집니다.
+* **아키텍처 해결책:** 파이프라인에서 두 모델이 모두 필요하다면 **절대 건별로 교차 호출(`A→B→A→B`)하지 말고, `A` 작업을 모두 배치 처리한 뒤 `B`로 전환(`A→A→A → B→B→B`)**하세요.
+* 🔬 **실기기 재현 리포지토리:** 👉 [`kakasolg/mlkit-genai-model-switch-slowdown`](https://github.com/kakasolg/mlkit-genai-model-switch-slowdown) *(Pixel 10/11에서 단일·동일설정·교차모델별 p50 지연시간 대조 재현 앱)*
+
+### 5) 탐색 유도 키워드 (AI 위임)
+* **세팅 위임:** `"Android Kotlin ML Kit GenAI Prompt API Generation.getClient and getBaseModelName check"`
+* **심화 키워드:** `Android AICore Gemini Nano resident model eviction`, `ML Kit GenAI ModelReleaseStage ModelPreference`, `on-device LLM pipeline batching`
+
+---
+
+## 🍎 Bonus: iOS (SwiftPM / XCFramework) 빌드 함정 (3줄 요약)
+
+1. 업스트림 모노레포(`google-ai-edge/LiteRT`)를 SwiftPM 의존성으로 직접 추가하면, iOS와 무관한 Android/데스크톱 바이너리(`.so`, `.dylib`)의 Git LFS 체크아웃 때문에 **`error: Git LFS is not installed`** 또는 로컬 미러 체크아웃 실패([`LiteRT#8521`](https://github.com/google-ai-edge/LiteRT/issues/8521))가 발생합니다.
+2. 과거에는 LFS를 제거한 포크([`kakasolg/LiteRT`](https://github.com/kakasolg/LiteRT))로 우회해야 했으나, 이제는 공식 경량 패키지인 **[`google-ai-edge/LiteRT-Swift`](https://github.com/google-ai-edge/LiteRT-Swift)** (`from: "2.3.0"`)를 사용하면 XCFramework 릴리스 에셋만 깔끔하게 내려받습니다.
+3. Apple Core AI / Metal FP16 경로에서도 Gemma 3 계열 활성화 오버플로우로 인한 `NaN` 임베딩 이슈가 보고되므로, iOS 역시 배포 전 [Frame 03](#frame-03-침묵의-실패-방어-크래시-없이-0벡터와-nan을-뱉는-gpu)의 `--outputs` 참조 비교로 출력 무결성을 검증하세요.
