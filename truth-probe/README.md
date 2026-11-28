@@ -1,6 +1,22 @@
 # 🛠️ LiteRT Truth Probe (MVP)
 
-권한 0개·오버레이 없이 실기기에서 **`CPU (4T)` → `GPU (Default/FP16)` → `GPU (FP32)` → `NPU (Explicit)`** 4단계를 순차 계측하고, **Silent Zero(`L2 < 1e-4`), `NaN/Inf`, Cosine 불일치(`< 0.99`), 속도 역전(`SLOWER_THAN_CPU`)**을 자동 판정하는 최소 진단 앱입니다.
+권한 0개·오버레이 없이 실기기에서 **`CPU (4T)` → `GPU (Default/FP16)` → `GPU (FP32)` → `NPU (Explicit)`** 4단계(`.litertlm`은 `CPU` → `GPU` → `NPU` 3단계)를 순차 계측하고, **Silent Zero(`L2 < 1e-4`), `NaN/Inf`, Cosine 불일치(`< 0.99`), 속도 역전(`SLOWER_THAN_CPU`)**을 자동 판정하는 최소 진단 앱입니다.
+
+### 판정 규칙
+
+| Status | 뜻 |
+| :--- | :--- |
+| `BASE` | CPU 기준선이 정상(NaN 없음, L2 ≥ `1e-4`). 이 경우에만 뒤 단계를 기준선과 비교합니다 |
+| `NAN_INF` / `SILENT_ZERO` | 출력에 NaN·Inf가 있거나 L2가 `1e-4` 미만 |
+| `NO_BASELINE` | CPU 기준선이 실패했거나 비정상이라 비교할 수 없음 (예전 코드는 이때 `PASS`가 나올 수 있었음) |
+| `COSINE_DRIFT` | CPU 대비 Cosine `< 0.99`, 또는 출력 크기가 CPU와 다름 |
+| `CPU_FALLBACK_SUSPECTED` | NPU 요청이 끝났지만 출력이 CPU와 원소별 `1e-6` 이내로 같음. LiteRT API는 실제 실행 하드웨어를 알려 주지 않으므로 Logcat으로 확인하세요 |
+| `SLOWER_THAN_CPU` / `PASS` | 정밀도는 정상이고 CPU보다 느림 / 빠름 |
+| `INIT_FAILED` | 초기화나 실행 중 예외 (Note에 예외 클래스) |
+
+* 정수 입력은 `[1, 500)` 토큰 ID로 채우고, 텐서 이름에 `mask`가 들어간 입력은 모두 `1`로 채웁니다. 변환기가 이름을 `serving_default_args_N`으로 바꾼 모델에서는 mask를 알아보지 못합니다.
+* `PSS Δ`는 한 프로세스에서 단계를 차례로 돌며 잰 값입니다. 앞 단계가 메모리를 늦게 반납하면 음수가 나올 수 있어(Note에 표시) 단계 사이 메모리 비교용으로는 참고만 하세요.
+* JSON 리포트에서 NaN·Inf 값은 `null`로 씁니다.
 
 ## 1분 실행 (모델 파일은 리포지토리에 포함되지 않습니다)
 
@@ -18,6 +34,8 @@
 > 테스트 모델 다운로드/변환 및 Android Studio Gradle 빌드 세팅이 필요하다면 [AI 위임 프롬프트 모음](../ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)을 사용하세요.
 
 ## 📊 실측 리포트 비교 (`embeddinggemma-300M_seq256_mixed-precision.tflite`, LiteRT `2.3.2`)
+
+> 아래 두 표는 판정 규칙을 고치기 전 코드(`620a4cb`)로 잰 값입니다. 지금 코드로 다시 돌리면 `NPU (Explicit)` 행은 출력이 CPU와 같은 한 `CPU_FALLBACK_SUSPECTED`로 나올 것으로 예상하지만, 아직 기기에서 다시 돌려 보지 않았습니다. Pixel NPU 행의 `PSS Δ -590.6`은 앞 GPU 단계가 메모리를 늦게 반납한 영향으로 보입니다.
 
 ### 1) Google Pixel 10 Pro XL (Tensor G5 / PowerVR, Android 17 / API 37)
 
@@ -40,4 +58,5 @@
 ### 양대 칩셋 핵심 요약
 * **GPU 침묵 실패 패턴 분기:** 기본 GPU(FP16)는 크래시 없이 PowerVR에서 **`SILENT_ZERO` (`L2 0.0000`)**, Adreno 730에서 **`NAN_INF` (`82.5 ms`로 빨라 보이지만 출력 전원 `NaN`)**으로 붕괴합니다.
 * **GPU FP32 정밀도 복구 시 속도 역전 & 메모리 폭증:** `FP32` 강제 시 정밀도는 복구(`Cos 0.9965`)되지만 4스레드 CPU 대비 Pixel **`0.33x` (`267.0 ms`, +500.3 MB)**, Fold4 **`0.79x` (`133.6 ms`, +1,236.9 MB)**로 양쪽 모두 느려집니다.
-* **NPU Explicit 조용한 CPU 폴백:** 양 기기 모두 `kLiteRtStatusErrorNotFound` 경고 후 예외 없이 기본 XNNPACK CPU(`172.9 ms` / `227.2 ms`, `0.46x~0.52x`)로 조용히 폴백하며, OpenCL GPU 타이밍은 `readFloat()` 동기화까지 포함해 계측합니다.
+* **NPU Explicit는 CPU 폴백으로 보임:** 양 기기 모두 예외 없이 끝났지만 출력이 CPU와 같고(`Cos 1.0000`) 더 느렸습니다(`172.9 ms` / `227.2 ms`, `0.46x~0.52x`). 실행 당시 Logcat에 `kLiteRtStatusErrorNotFound` 경고가 있었다고 기록했지만 로그 원문은 이 저장소에 없습니다. 이 앱에는 Google Tensor용 NPU 런타임(`litert-npu-runtime-google-tensor`)만 들어 있어서, Fold4(Snapdragon)에서는 처음부터 NPU를 쓸 수 없는 구성입니다.
+* OpenCL GPU 타이밍은 `readFloat()` 동기화까지 포함해 계측합니다.

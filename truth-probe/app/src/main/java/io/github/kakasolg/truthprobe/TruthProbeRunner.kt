@@ -24,6 +24,10 @@ enum class ProbeStatus {
     NAN_INF,
     COSINE_DRIFT,
     SLOWER_THAN_CPU,
+    /** NPU request finished, but the output is identical to the CPU baseline: most likely a silent CPU fallback. */
+    CPU_FALLBACK_SUSPECTED,
+    /** The CPU baseline failed or was unhealthy, so this backend could not be compared against it. */
+    NO_BASELINE,
     INIT_FAILED,
 }
 
@@ -63,9 +67,9 @@ data class TruthProbeReport(
         results.forEachIndexed { idx, r ->
             if (idx > 0) append(",")
             append(
-                """{"backend":"${esc(r.backendName)}","status":"${r.status}","initMs":${r.initMs ?: "null"},""" +
-                    """"p50Ms":${r.p50LatencyMs ?: "null"},"l2Norm":${r.l2Norm ?: "null"},""" +
-                    """"cosineVsCpu":${r.cosineVsCpu ?: "null"},"pssDeltaMb":${r.pssDeltaMb ?: "null"},""" +
+                """{"backend":"${esc(r.backendName)}","status":"${r.status}","initMs":${num(r.initMs)},""" +
+                    """"p50Ms":${num(r.p50LatencyMs)},"l2Norm":${num(r.l2Norm)},""" +
+                    """"cosineVsCpu":${num(r.cosineVsCpu)},"pssDeltaMb":${num(r.pssDeltaMb)},""" +
                     """"note":"${esc(r.note)}"}""",
             )
         }
@@ -75,15 +79,33 @@ data class TruthProbeReport(
     private fun fmt(v: Double?, digits: Int = 1): String =
         if (v == null || v.isNaN() || v.isInfinite()) "-" else String.format(Locale.US, "%.${digits}f", v)
 
-    private fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    // JSON has no NaN/Infinity literals: emit null so a NAN_INF report still parses.
+    private fun num(v: Double?): String =
+        if (v == null || v.isNaN() || v.isInfinite()) "null" else v.toString()
+
+    private fun esc(s: String): String = buildString {
+        for (c in s) {
+            when {
+                c == '\\' -> append("\\\\")
+                c == '"' -> append("\\\"")
+                c == '\n' -> append("\\n")
+                c == '\r' -> append("\\r")
+                c == '\t' -> append("\\t")
+                c < ' ' -> append(String.format(Locale.US, "\\u%04x", c.code))
+                else -> append(c)
+            }
+        }
+    }
 }
 
 /**
- * Runs 4 sequential hardware probes with identical deterministic inputs and NO automatic fallback:
- *   1) CPU (4 Threads)         — baseline
+ * Runs sequential hardware probes with identical deterministic inputs and NO automatic retry.
+ * `.tflite` (CompiledModel) runs 4 stages:
+ *   1) CPU (4 Threads)         — baseline; later stages are compared only if it is healthy
  *   2) GPU (Default / FP16)    — detects silent zero vectors & NaN/Inf
  *   3) GPU (FP32 Enforced)     — verifies precision recovery vs latency regression
- *   4) NPU (Explicit)          — verifies dispatch without silent CPU fallback
+ *   4) NPU (Explicit)          — an output identical to CPU is flagged as a suspected CPU fallback
+ * `.litertlm` (LiteRT-LM EmbeddingEngine) runs 3 stages: CPU, GPU, NPU (Explicit).
  */
 class TruthProbeRunner(
     private val cacheDir: File,
@@ -95,11 +117,14 @@ class TruthProbeRunner(
     companion object {
         private const val MIN_NORM = 1e-4
         private const val MIN_COSINE = 0.99
+        private const val CPU_MATCH_MAX_ABS_DIFF = 1e-6
         private const val DETERMINISTIC_SEED = 42
         private const val PROBE_TEXT = "LiteRT truth probe deterministic verification text."
     }
 
-    private data class TensorSpec(val dataType: DataType, val numElements: Int)
+    private data class TensorSpec(val name: String, val dataType: DataType, val numElements: Int) {
+        val isMask: Boolean get() = name.contains("mask", ignoreCase = true)
+    }
     private sealed class SyntheticInput {
         class Int32(val data: IntArray) : SyntheticInput()
         class Int64(val data: LongArray) : SyntheticInput()
@@ -190,13 +215,10 @@ class TruthProbeRunner(
                 val p50Ms = median(latencies)
                 val pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0
 
-                if (isBase) {
-                    cpuBaselineVec = vector
-                    cpuBaselineP50 = p50Ms
-                }
-                evaluate(
+                val verdict = evaluate(
                     backendName = name,
                     isBase = isBase,
+                    isNpu = name.startsWith("NPU"),
                     initMs = initMs,
                     p50Ms = p50Ms,
                     pssDeltaMb = pssDeltaMb,
@@ -204,6 +226,12 @@ class TruthProbeRunner(
                     cpuBaselineVec = cpuBaselineVec,
                     cpuBaselineP50 = cpuBaselineP50,
                 )
+                // Only a healthy CPU result may serve as the baseline for later backends.
+                if (isBase && verdict.status == ProbeStatus.BASE) {
+                    cpuBaselineVec = vector
+                    cpuBaselineP50 = p50Ms
+                }
+                verdict
             } catch (t: Throwable) {
                 ProbeBackendResult(
                     backendName = name,
@@ -266,21 +294,22 @@ class TruthProbeRunner(
                 val p50Ms = median(latencies)
                 val pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0
 
-                if (isBase) {
-                    cpuBaselineVec = vector
-                    cpuBaselineP50 = p50Ms
-                }
-                evaluate(
+                val verdict = evaluate(
                     backendName = name,
                     isBase = isBase,
+                    isNpu = name.startsWith("NPU"),
                     initMs = initMs,
                     p50Ms = p50Ms,
                     pssDeltaMb = pssDeltaMb,
                     vector = vector,
                     cpuBaselineVec = cpuBaselineVec,
                     cpuBaselineP50 = cpuBaselineP50,
-                    extraNote = if (name.startsWith("NPU")) "actual backend: verify logcat" else "",
                 )
+                if (isBase && verdict.status == ProbeStatus.BASE) {
+                    cpuBaselineVec = vector
+                    cpuBaselineP50 = p50Ms
+                }
+                verdict
             } catch (t: Throwable) {
                 ProbeBackendResult(
                     backendName = name,
@@ -305,28 +334,36 @@ class TruthProbeRunner(
     private fun evaluate(
         backendName: String,
         isBase: Boolean,
+        isNpu: Boolean,
         initMs: Double,
         p50Ms: Double,
         pssDeltaMb: Double,
         vector: FloatArray,
         cpuBaselineVec: FloatArray?,
         cpuBaselineP50: Double?,
-        extraNote: String = "",
     ): ProbeBackendResult {
         val hasNanOrInf = vector.any { it.isNaN() || it.isInfinite() }
         val norm = if (hasNanOrInf) Double.NaN else l2Norm(vector)
+        val sizeMismatch = cpuBaselineVec != null && cpuBaselineVec.size != vector.size
         val cosine = when {
             hasNanOrInf -> Double.NaN
             isBase -> 1.0
-            cpuBaselineVec != null -> cosineSimilarity(cpuBaselineVec, vector)
+            cpuBaselineVec != null && !sizeMismatch -> cosineSimilarity(cpuBaselineVec, vector)
             else -> null
         }
+        // Neither LiteRT CompiledModel nor LiteRT-LM reports the device that actually ran the graph.
+        // An NPU result that matches the CPU baseline to float rounding is treated as a likely CPU fallback.
+        val matchesCpu = isNpu && cpuBaselineVec != null && !sizeMismatch && !hasNanOrInf &&
+            maxAbsDiff(cpuBaselineVec, vector) <= CPU_MATCH_MAX_ABS_DIFF
 
         val status = when {
             hasNanOrInf -> ProbeStatus.NAN_INF
             norm < MIN_NORM -> ProbeStatus.SILENT_ZERO
             isBase -> ProbeStatus.BASE
+            cpuBaselineVec == null -> ProbeStatus.NO_BASELINE
+            sizeMismatch -> ProbeStatus.COSINE_DRIFT
             cosine != null && cosine < MIN_COSINE -> ProbeStatus.COSINE_DRIFT
+            matchesCpu -> ProbeStatus.CPU_FALLBACK_SUSPECTED
             cpuBaselineP50 != null && p50Ms > cpuBaselineP50 -> ProbeStatus.SLOWER_THAN_CPU
             else -> ProbeStatus.PASS
         }
@@ -336,7 +373,15 @@ class TruthProbeRunner(
         } else {
             ""
         }
-        val note = listOf(speedNote, extraNote).filter { it.isNotEmpty() }.joinToString("; ")
+        val notes = listOf(
+            speedNote,
+            if (sizeMismatch) "output size ${vector.size} vs CPU ${cpuBaselineVec?.size}" else "",
+            if (matchesCpu) "output identical to CPU; check logcat for the real backend" else "",
+            if (isNpu && !matchesCpu) "actual backend not reported; check logcat" else "",
+            // Stages share one process: memory freed late by an earlier stage can make this negative.
+            if (pssDeltaMb < 0.0) "PSS Δ<0: earlier stage released memory late" else "",
+        )
+        val note = notes.filter { it.isNotEmpty() }.joinToString("; ")
 
         return ProbeBackendResult(
             backendName = backendName,
@@ -355,22 +400,42 @@ class TruthProbeRunner(
         return try {
             List(itp.inputTensorCount) { i ->
                 val t = itp.getInputTensor(i)
-                TensorSpec(t.dataType(), t.numElements())
+                TensorSpec(t.name().orEmpty(), t.dataType(), t.numElements())
             }
         } finally {
             itp.close()
         }
     }
 
+    /**
+     * Integer inputs get token IDs in [1, 500); an input whose tensor name contains "mask" gets all 1s
+     * (every position attended) instead of random values. Converters sometimes rename inputs to
+     * `serving_default_args_N`, in which case a mask cannot be recognised and is filled like token IDs.
+     */
     private fun buildDeterministicInputs(specs: List<TensorSpec>): List<SyntheticInput> {
         val rng = Random(DETERMINISTIC_SEED)
         return specs.map { spec ->
             when (spec.dataType) {
-                DataType.INT32 -> SyntheticInput.Int32(IntArray(spec.numElements) { rng.nextInt(1, 500) })
-                DataType.INT64 -> SyntheticInput.Int64(LongArray(spec.numElements) { rng.nextLong(1, 500) })
-                else -> SyntheticInput.Float32(FloatArray(spec.numElements) { (rng.nextFloat() - 0.5f) })
+                DataType.INT32 -> SyntheticInput.Int32(
+                    if (spec.isMask) IntArray(spec.numElements) { 1 } else IntArray(spec.numElements) { rng.nextInt(1, 500) },
+                )
+                DataType.INT64 -> SyntheticInput.Int64(
+                    if (spec.isMask) LongArray(spec.numElements) { 1L } else LongArray(spec.numElements) { rng.nextLong(1, 500) },
+                )
+                else -> SyntheticInput.Float32(
+                    if (spec.isMask) FloatArray(spec.numElements) { 1f } else FloatArray(spec.numElements) { rng.nextFloat() - 0.5f },
+                )
             }
         }
+    }
+
+    private fun maxAbsDiff(a: FloatArray, b: FloatArray): Double {
+        var max = 0.0
+        for (i in a.indices) {
+            val d = kotlin.math.abs(a[i].toDouble() - b[i].toDouble())
+            if (d > max) max = d
+        }
+        return max
     }
 
     private fun l2Norm(v: FloatArray): Double {

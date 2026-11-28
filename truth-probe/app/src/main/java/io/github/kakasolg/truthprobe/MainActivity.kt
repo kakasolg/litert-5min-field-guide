@@ -123,7 +123,12 @@ class MainActivity : Activity() {
         running = true
         runButton.isEnabled = false
         copyButton.isEnabled = false
-        outputView.text = "Running 4-stage Truth Probe on ${modelFile.name}...\n(CPU 4T -> GPU Default -> GPU FP32 -> NPU Explicit)"
+        val stages = if (modelFile.name.endsWith(".litertlm", ignoreCase = true)) {
+            "3-stage Truth Probe on ${modelFile.name}...\n(CPU -> GPU -> NPU Explicit, LiteRT-LM EmbeddingEngine)"
+        } else {
+            "4-stage Truth Probe on ${modelFile.name}...\n(CPU 4T -> GPU Default -> GPU FP32 -> NPU Explicit)"
+        }
+        outputView.text = "Running $stages"
 
         val runner = TruthProbeRunner(
             cacheDir = cacheDir,
