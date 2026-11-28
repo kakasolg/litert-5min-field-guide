@@ -19,6 +19,7 @@ import androidx.lifecycle.lifecycleScope
  * For a .litertlm model, --es text "..." sets the text LiteRT-LM embeds.
  * --es baseline_model <file> runs the CPU stage on that file instead (for NPU-only model files).
  * --es kind classifier compares a .tflite output as class scores (top-1, top-5, KL); default embedding.
+ * --es kind llm runs a .litertlm LLM greedily on fixed prompts and compares text and speed with CPU.
  * Results go to Logcat (tag TruthProbe: Markdown, "JSON: ...", "SAVED: <dir>") and to
  * /sdcard/Android/data/io.github.kakasolg.truthprobe/files/runs/<timestamp>/.
  */
@@ -33,6 +34,7 @@ class MainActivity : ComponentActivity() {
         private const val EXTRA_BASELINE_MODEL = "baseline_model"
         private const val EXTRA_THREADS = "threads"
         private const val EXTRA_RUNS = "runs"
+        private const val EXTRA_STAGES = "stages"
         private const val EXTRA_AUTO_RUN = "auto_run"
     }
 
@@ -54,23 +56,41 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        val autoRun = intent.getBooleanExtra(EXTRA_AUTO_RUN, false)
+        // Do not mutate controller paths/settings while a probe is already running.
+        if (controller.busy && (autoRun || intent.hasExtra(EXTRA_MODEL_PATH))) return
         intent.getStringExtra(EXTRA_MODEL_PATH)?.takeIf { it.isNotBlank() }?.let { controller.setPath(FileSlot.MODEL, it) }
-        // An auto-run without an .npz extra means synthetic inputs, even if the UI had one selected.
-        if (intent.hasExtra(EXTRA_INPUTS_NPZ) || intent.getBooleanExtra(EXTRA_AUTO_RUN, false)) {
+        // An auto-run resets optional extras that were not supplied, so an earlier run's settings do not leak in.
+        if (intent.hasExtra(EXTRA_INPUTS_NPZ) || autoRun) {
             controller.setPath(FileSlot.INPUTS, intent.getStringExtra(EXTRA_INPUTS_NPZ).orEmpty())
         }
-        if (intent.hasExtra(EXTRA_REFERENCE_NPZ) || intent.getBooleanExtra(EXTRA_AUTO_RUN, false)) {
+        if (intent.hasExtra(EXTRA_REFERENCE_NPZ) || autoRun) {
             controller.setPath(FileSlot.REFERENCE, intent.getStringExtra(EXTRA_REFERENCE_NPZ).orEmpty())
         }
-        if (intent.hasExtra(EXTRA_BASELINE_MODEL) || intent.getBooleanExtra(EXTRA_AUTO_RUN, false)) {
+        if (intent.hasExtra(EXTRA_BASELINE_MODEL) || autoRun) {
             controller.setPath(FileSlot.BASELINE, intent.getStringExtra(EXTRA_BASELINE_MODEL).orEmpty())
         }
-        intent.getStringExtra(EXTRA_KIND)?.let { k ->
-            ProbeKind.entries.firstOrNull { it.name.equals(k, ignoreCase = true) }?.let(controller::selectKind)
+        if (intent.hasExtra(EXTRA_KIND) || autoRun) {
+            val parsed = intent.getStringExtra(EXTRA_KIND)?.let { k ->
+                ProbeKind.entries.firstOrNull { it.name.equals(k, ignoreCase = true) }
+            }
+            controller.selectKind(parsed ?: ProbeKind.EMBEDDING)
         }
-        intent.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { controller.probeText = it }
-        if (intent.hasExtra(EXTRA_THREADS)) controller.threads = intent.getIntExtra(EXTRA_THREADS, 4).coerceIn(1, 8)
-        if (intent.hasExtra(EXTRA_RUNS)) controller.measureRuns = intent.getIntExtra(EXTRA_RUNS, 5).coerceIn(1, 100)
-        if (intent.getBooleanExtra(EXTRA_AUTO_RUN, false)) controller.run() else if (intent.hasExtra(EXTRA_MODEL_PATH)) controller.check()
+        if (intent.hasExtra(EXTRA_TEXT) || autoRun) {
+            controller.probeText = intent.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: DEFAULT_PROBE_TEXT
+        }
+        if (intent.hasExtra(EXTRA_THREADS) || autoRun) {
+            controller.threads = intent.getIntExtra(EXTRA_THREADS, 4).coerceIn(1, 8)
+        }
+        if (intent.hasExtra(EXTRA_RUNS) || autoRun) {
+            controller.measureRuns = intent.getIntExtra(EXTRA_RUNS, 5).coerceIn(1, 100)
+        }
+        if (intent.hasExtra(EXTRA_STAGES) || autoRun) {
+            val parsed = intent.getStringExtra(EXTRA_STAGES)?.split(',')?.mapNotNull { token ->
+                Stage.entries.firstOrNull { it.name.equals(token.trim(), ignoreCase = true) }
+            }?.toSet()
+            controller.stages = if (parsed.isNullOrEmpty()) Stage.entries.toSet() else parsed + Stage.CPU
+        }
+        if (autoRun) controller.run() else if (intent.hasExtra(EXTRA_MODEL_PATH)) controller.check()
     }
 }

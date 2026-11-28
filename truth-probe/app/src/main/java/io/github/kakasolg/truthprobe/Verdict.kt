@@ -172,9 +172,10 @@ object Verdict {
         val sizeMismatch = baselineOutputs != null && outputs.indices.any { outputs[it].size != baselineOutputs[it].size }
         // Probabilities or logits: decided from the CPU output when there is one, so every backend is read alike.
         val asProbs = (baselineOutputs ?: outputs).all(::looksLikeProbabilities)
-        val probs = if (hasNanOrInf) null else outputs.map { toProbabilities(it, asProbs) }
+        // A silent-zero output would normalize to a uniform distribution where every class ties for top-1 (100%).
+        val probs = if (hasNanOrInf || silentZero) null else outputs.map { toProbabilities(it, asProbs) }
         // A softmax output that no longer sums to 1 lost (or gained) probability mass, e.g. fp16 underflow.
-        val worstMass = if (!asProbs || hasNanOrInf) null else outputs.map { v -> v.sumOf { it.toDouble() } }
+        val worstMass = if (!asProbs || hasNanOrInf || silentZero) null else outputs.map { v -> v.sumOf { it.toDouble() } }
             .maxByOrNull { abs(it - 1.0) }?.takeIf { abs(it - 1.0) > 0.01 }
 
         var top1VsCpu: Double? = null
@@ -247,6 +248,173 @@ object Verdict {
         )
     }
 
+    // ── LLM (greedy generation) ──
+
+    /**
+     * A prompt with a simple, wording-independent answer check. Greedy text on GPU or NPU usually words
+     * the answer differently from CPU after a few tokens (seen even with FP32 activations), so correctness
+     * is judged by the answer, not by matching CPU text.
+     */
+    data class LlmPrompt(val text: String, val expect: String, val check: ((String) -> Boolean)?)
+
+    private fun isPrime(n: Long): Boolean = n > 1 && java.math.BigInteger.valueOf(n).isProbablePrime(20)
+
+    val BUILTIN_PROMPTS = listOf(
+        LlmPrompt("Explain in two sentences why the sky is blue.", "mentions scattering") {
+            it.contains("scatter", ignoreCase = true)
+        },
+        LlmPrompt("한국의 수도는 어디인가요? 한 문장으로 답하세요.", "contains 서울") { "서울" in it },
+        LlmPrompt("List three prime numbers greater than 10, separated by commas.", "three primes > 10") { t ->
+            // Ignore a preamble repeating "> 10" / "greater than 10" or numbered list markers ("1. 11").
+            val cleaned = t
+                .replace(Regex("(?i)(?:(?:greater|larger|bigger|more)\\s+than|above|over|>)\\s*10\\b"), "")
+                .replace(Regex("(?m)^\\s*\\d+[.)]\\s+"), "")
+            val n = Regex("\\d+").findAll(cleaned).map { it.value.toLongOrNull() }.toList().distinct()
+            n.size >= 3 && n.take(3).all { it != null && it > 10 && isPrime(it) }
+        },
+        LlmPrompt("Write one sentence about a phone that is running out of battery.", "mentions battery or charge") {
+            Regex("batter|charg|power", RegexOption.IGNORE_CASE).containsMatchIn(it)
+        },
+    )
+
+    /**
+     * A prompt's greedy output from one backend. [chunks] are the streamed text pieces, roughly one per
+     * decoded token; LiteRT-LM's public API exposes no token IDs, so comparisons work on chunks and text.
+     */
+    data class LlmRun(
+        val prompt: String,
+        val chunks: List<String>,
+        val ttftMs: Double,
+        val prefillTps: Double,
+        val decodeTps: Double,
+        val decodeTokens: Int,
+        val check: ((String) -> Boolean)? = null,
+        /** Optional content-only response without thinking/other channels; used by [answerOk] when non-null. */
+        val answerText: String? = null,
+    ) {
+        val text: String get() = chunks.joinToString("")
+        /** null for a prompt without a check (a custom prompt). */
+        val answerOk: Boolean? get() = check?.invoke(answerText ?: text)
+    }
+
+    /** The same chunk this many times in a row is treated as a stuck loop. */
+    const val MAX_REPEAT_RUN = 8
+
+    /** Empty, stuck repeating, or containing U+FFFD (bytes that did not decode as text). */
+    fun degenerateReason(run: LlmRun): String? {
+        val t = run.text
+        if (t.isBlank()) return "empty output"
+        if ('\uFFFD' in t) return "broken characters (U+FFFD)"
+        var longest = 1
+        var current = 1
+        val pieces = run.chunks.filter { it.isNotEmpty() }
+        for (i in 1 until pieces.size) {
+            current = if (pieces[i] == pieces[i - 1]) current + 1 else 1
+            longest = maxOf(longest, current)
+        }
+        if (longest >= MAX_REPEAT_RUN) return "the same piece repeated $longest times"
+        return null
+    }
+
+    /** Number of leading chunks that are identical in both runs. */
+    fun sameLeadingChunks(a: List<String>, b: List<String>): Int {
+        var n = 0
+        while (n < a.size && n < b.size && a[n] == b[n]) n++
+        return n
+    }
+
+    /** Shared text prefix as a share of the longer text (1.0 = identical text). */
+    fun textPrefixMatch(a: String, b: String): Double {
+        val longer = maxOf(a.length, b.length)
+        if (longer == 0) return 1.0
+        return a.commonPrefixWith(b).length.toDouble() / longer
+    }
+
+    fun judgeLlm(
+        name: String,
+        stage: Stage,
+        initMs: Double,
+        runs: List<LlmRun>,
+        pssDeltaMb: Double,
+        baseline: List<LlmRun>?,
+    ): ProbeBackendResult {
+        val isBase = stage == Stage.CPU
+        val ttft = median(runs.map { it.ttftMs }.toDoubleArray())
+        val prefill = median(runs.map { it.prefillTps }.toDoubleArray())
+        val decode = median(runs.map { it.decodeTps }.toDoubleArray())
+        val degenerate = runs.mapIndexedNotNull { i, r ->
+            degenerateReason(r)?.let { reason ->
+                // A prompt that is degenerate on CPU too is the model's behavior, not this backend's failure.
+                if (baseline != null && degenerateReason(baseline[i]) != null) null else "prompt ${i + 1}: $reason"
+            }
+        }
+        val checked = runs.filter { it.answerOk != null }
+        val answersOk = if (checked.isEmpty()) null else checked.count { it.answerOk == true }.toDouble() / checked.size
+        // A wrong answer counts against this backend only where CPU got it right.
+        val wrong = runs.indices.filter { i ->
+            runs[i].answerOk == false && (isBase || baseline == null || baseline[i].answerOk != false)
+        }
+        var sameChunks: Int? = null
+        var textMatch: Double? = null
+        var differs = 0
+        if (baseline != null) {
+            sameChunks = runs.indices.minOf { sameLeadingChunks(baseline[it].chunks, runs[it].chunks) }
+            textMatch = runs.indices.minOf { textPrefixMatch(baseline[it].text, runs[it].text) }
+            differs = runs.indices.count { baseline[it].text != runs[it].text }
+        }
+        val msPerToken = if (decode > 0) 1000.0 / decode else Double.NaN
+        val baseMsPerToken = baseline?.let { b ->
+            median(b.map { it.decodeTps }.toDoubleArray()).let { if (it > 0) 1000.0 / it else null }
+        }
+
+        val status = when {
+            degenerate.isNotEmpty() -> ProbeStatus.DEGENERATE_OUTPUT
+            wrong.isNotEmpty() -> ProbeStatus.WRONG_ANSWER
+            isBase -> ProbeStatus.BASE
+            baseline == null -> ProbeStatus.NO_BASELINE
+            baseMsPerToken != null && msPerToken > baseMsPerToken -> ProbeStatus.SLOWER_THAN_CPU
+            else -> ProbeStatus.PASS
+        }
+        val speed = if (!isBase && baseMsPerToken != null && msPerToken > 0) baseMsPerToken / msPerToken else null
+        val notes = listOf(
+            degenerate.joinToString("; "),
+            if (wrong.isNotEmpty()) "wrong answer on prompt " + wrong.joinToString(", ") { "${it + 1}" } +
+                (if (isBase) " (CPU too: the model, not a backend)" else "") else "",
+            if (differs > 0) "worded differently from CPU on $differs of ${runs.size} prompts (normal for greedy decoding across backends)" else "",
+            if (stage == Stage.NPU && differs == 0 && baseline != null) "text identical to CPU; that alone does not show which device ran" else "",
+            if (pssDeltaMb < 0.0) "PSS Δ<0: earlier stage released memory late" else "",
+        )
+        return ProbeBackendResult(
+            backendName = name,
+            status = status,
+            initMs = initMs,
+            p50LatencyMs = msPerToken,
+            l2Norm = null,
+            cosineVsCpu = null,
+            cosineVsReference = null,
+            speedVsCpu = speed,
+            pssDeltaMb = pssDeltaMb,
+            note = notes.filter { it.isNotEmpty() }.joinToString("; "),
+            ttftMs = ttft,
+            prefillTps = prefill,
+            decodeTps = decode,
+            sameChunks = sameChunks,
+            textMatch = textMatch,
+            sampleText = sample(runs, baseline, wrong),
+            answersOk = answersOk,
+        )
+    }
+
+    /** The answer to show on the result card: the first failing prompt's, else the first prompt's. */
+    private fun sample(runs: List<LlmRun>, baseline: List<LlmRun>?, wrong: List<Int>): String? {
+        val degenerate = runs.indices.filter { i ->
+            degenerateReason(runs[i]) != null && (baseline == null || degenerateReason(baseline[i]) == null)
+        }
+        val i = (degenerate + wrong).minOrNull()
+        val text = runs.getOrNull(i ?: 0)?.text?.replace(Regex("\\s+"), " ")?.trim()?.take(120) ?: return null
+        return if (i != null) "prompt ${i + 1}: $text" else text
+    }
+
     /** Dequantizes INT8 (signed) or UINT8 (unsigned) bytes: value = scale * (q - zeroPoint). */
     fun dequantize(bytes: ByteArray, scale: Float, zeroPoint: Int, unsigned: Boolean): FloatArray =
         FloatArray(bytes.size) {
@@ -284,8 +452,9 @@ object Verdict {
     }
 
     fun median(values: DoubleArray): Double {
-        val sorted = values.sortedArray()
-        val mid = sorted.size / 2
-        return if (sorted.size % 2 == 0) (sorted[mid - 1] + sorted[mid]) / 2.0 else sorted[mid]
+        val finite = values.filter { it.isFinite() }.sorted()
+        if (finite.isEmpty()) return Double.NaN
+        val mid = finite.size / 2
+        return if (finite.size % 2 == 0) (finite[mid - 1] + finite[mid]) / 2.0 else finite[mid]
     }
 }

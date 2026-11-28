@@ -31,9 +31,10 @@
 | `--es inputs_npz` | 실제 입력 `.npz` (생략하면 합성 입력) |
 | `--es reference_npz` | 참조 출력 `.npz` (`inputs_npz`가 있어야 함) |
 | `--ei threads` / `--ei runs` | CPU 스레드 수(기본 4) / p50을 잴 반복 횟수(기본 5) |
+| `--es kind llm` | `.litertlm` LLM을 그리디로 생성해 답 검사·속도를 비교 (아래 참고) |
 | `--es kind classifier` | `.tflite` 출력을 클래스 점수로 비교 (top-1·top-5·KL. 아래 참고). 기본은 `embedding` |
 | `--es baseline_model` | CPU 단계만 이 파일로 돌림 (NPU 전용 모델 파일을 검증할 때. 아래 참고) |
-| `--es text` | `.litertlm` 모델이 임베딩할 문장 (기본값은 영어 한 문장) |
+| `--es text` | `.litertlm` 임베딩 모델이 임베딩할 문장, LLM 모드에서는 내장 프롬프트 대신 쓸 프롬프트 |
 | `--ez auto_run true` | 바로 실행 |
 
 > 테스트 모델 다운로드/변환 및 Android Studio Gradle 빌드 세팅이 필요하다면 [AI 위임 프롬프트 모음](../ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)을 사용하세요.
@@ -47,6 +48,7 @@
 ```
 
 * `NpzTest`: numpy가 쓴 픽스처([`make_fixtures.py`](./app/src/test/resources/npz/make_fixtures.py))로 int8~64·uint·bool·float16/32/64·스칼라·압축·`.npy` 2.0 형식을 읽고, Fortran 순서·빅엔디언·문자열·배열 없는 파일은 거부하는지, 쓰기→읽기 왕복과 `samples/`의 예시 파일을 확인합니다.
+* `LlmVerdictTest`: Fold4에서 실제로 나온 Gemma 4 답(표현은 다르지만 맞는 답)이 통과하는지, 틀린 답·반복 출력은 잡는지, CPU도 틀린 문제는 백엔드 탓으로 돌리지 않는지 확인합니다.
 * `ClassifierVerdictTest`: 분류 모드의 판정을 고정합니다. 1위가 바뀌면 코사인이 높아도 `TOP1_FLIP`, 동점은 뒤집힘으로 보지 않고, 합이 0.98로 줄어든 fp16 확률은 다시 softmax하지 않고 정규화합니다(Fold4에서 실제로 본 경우).
 * `VerdictTest`: 상태마다 어떤 출력에서 그 판정이 나오는지 고정합니다. 예를 들어 CPU도 0이면 `SILENT_ZERO`가 아니고, NPU 출력이 CPU와 반올림 수준까지 같을 때만 `CPU_FALLBACK_SUSPECTED`, GPU는 같아도 폴백으로 보지 않습니다.
 * `ReportTest`: NaN이 JSON에서 `null`이 되는지, 따옴표·줄바꿈·제어 문자가 이스케이프되는지, 오류 메시지의 `|`나 줄바꿈이 Markdown 표를 깨지 않는지 확인합니다.
@@ -104,6 +106,36 @@
 * 정답 라벨 경로도 확인했습니다. 라벨이 분명한 2장(Grace Hopper → military uniform, Welsh springer spaniel)에서 TF 모델은 모든 백엔드에서 Accuracy 50%였습니다(스패니얼을 Brittany spaniel로 분류).
 * 양자화(INT8/UINT8) 출력의 실수 복원은 단위 테스트로만 확인했고, 양자화 분류 모델로 기기에서 돌려 보지는 않았습니다.
 
+## LLM (LLM 모드)
+
+`.litertlm` LLM을 LiteRT-LM `Engine`으로 백엔드마다 그리디 생성(top-k 1, temperature 0, 프롬프트당 최대 64토큰)하고, 답이 맞는지와 속도를 비교합니다. 화면의 *Model type*에서 **LLM (greedy)**를 고르거나 `--es kind llm`을 줍니다.
+
+```bash
+adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
+  --es model_path /data/local/tmp/gemma-4-E2B-it.litertlm --es kind llm --ez auto_run true
+```
+
+* **단계:** CPU → GPU(기본 활성화 타입) → GPU(FP32 활성화, `EngineConfig.activationDataType`) → NPU. 백엔드마다 엔진을 새로 만들고, 프롬프트마다 새 대화를 엽니다.
+* **내장 프롬프트 4개와 답 검사:** 하늘이 파란 이유(→ "scatter" 언급), 한국의 수도(→ "서울" 포함), 10보다 큰 소수 3개(→ 처음 세 수가 모두 10보다 큰 소수), 배터리가 떨어지는 폰 한 문장(→ battery·charge·power 언급). CPU는 맞혔는데 다른 백엔드가 틀리면 `WRONG_ANSWER`입니다. `--es text`로 프롬프트를 주면 검사 없이 출력과 속도만 비교합니다.
+* **속도:** LiteRT-LM 벤치마크 정보(`ExperimentalFlags.enableBenchmark`)의 첫 토큰까지 시간(TTFT), prefill·decode tok/s를 프롬프트별 중앙값으로 냅니다. `ms/token` 열은 decode 기준입니다. Init에는 LiteRT-LM의 컴파일 캐시가 반영돼 첫 실행이 더 깁니다(Fold4 GPU 11.3 s → 다음 실행 3.5 s).
+* **텍스트 비교는 참고용:** CPU와 같은 앞부분 조각 수(*Same chunks*)와 공통 접두 비율(*Text match*)도 보여 주지만 판정에는 쓰지 않습니다. 아래 결과처럼 FP32 활성화에서도 4~7번째 조각에서 표현이 갈라지는 것이 정상이었기 때문입니다. 처음에는 "앞 16조각이 CPU와 같아야 한다"는 기준을 두었다가, 실측에서 맞는 답까지 실패로 잡혀 답 검사로 바꿨습니다.
+* 각 백엔드의 프롬프트·답·조각 경계·속도는 `outputs_<backend>.txt`로 저장됩니다.
+* 실행 중에는 화면을 켜 둡니다. 화면이 잠긴 Pixel에서는 실행이 10분 넘게 진행되지 않았습니다.
+
+**기기 확인 (2026-11-28, `gemma-4-E2B-it.litertlm` 2.6 GB, 프롬프트 4개):**
+
+| 백엔드 | Pixel 10 Pro XL | Galaxy Z Fold4 |
+| :--- | :--- | :--- |
+| CPU | `BASE` · TTFT 367 ms · prefill 68 · decode **23.7** tok/s | `BASE` · TTFT 489 ms · prefill 50 · decode **25.7** tok/s |
+| GPU (기본 활성화) | **`WRONG_ANSWER`** · 답 3/4 · prefill 143 · decode 15.9 (0.67x) | `SLOWER_THAN_CPU` · 답 4/4 · TTFT 149 ms · prefill **204** · decode 25.6 (1.00x) |
+| GPU (FP32 활성화) | `SLOWER_THAN_CPU` · 답 4/4 · prefill 123 · decode 13.9 (0.59x) | `SLOWER_THAN_CPU` · 답 4/4 · prefill 174 · decode 24.6 (0.95x) |
+| NPU (Explicit) | `SLOWER_THAN_CPU` · 답 4/4 · CPU와 같은 텍스트 · decode 17.4 (0.73x) | `SLOWER_THAN_CPU` · 답 4/4 · CPU와 같은 텍스트 · decode 12.9 (0.50x) |
+
+* **Pixel GPU의 조용한 오답:** 기본 활성화 GPU가 "10보다 큰 소수 3개"에 `11, 1 lottery, 13`이라고 답했고, 다시 돌려도 `11, 1 lottery, 1 lottery`로 틀렸습니다. 예외는 없었고 나머지 세 답은 정상이었습니다. 같은 GPU에서 FP32 활성화로 바꾸면 `11, 13, 17`로 맞았습니다. EmbeddingGemma `.tflite`의 FP16 0벡터와 같은 패턴(기본 정밀도에서만 조용히 틀림)이 LLM에서도 나타난 것입니다. 원인 연산은 확인하지 않았습니다.
+* **GPU가 이기는 곳은 prefill:** 두 기기 모두 GPU가 첫 토큰까지 더 빠르고 prefill이 2~4배 빨랐지만, decode(토큰 생성)는 Pixel에서 CPU보다 느렸고 Fold4에서는 같았습니다. 긴 입력을 요약하는 앱이면 GPU, 짧은 입력에 긴 답이면 CPU가 나을 수 있습니다.
+* **NPU:** 두 기기 모두 예외 없이 끝났고 CPU와 같은 텍스트를 더 느리게 냈습니다. Tensor G5용으로 컴파일된 Gemma 4 파일을 쓰지 않았으므로 NPU에서 돈 것은 아닐 가능성이 크지만, 이번 로그로는 확인하지 못했습니다.
+* 프롬프트 4개, 프롬프트당 최대 64토큰의 짧은 측정입니다. 발열 관리는 하지 않았습니다.
+
 ## NPU 전용 모델 파일 검증 (CPU 기준선 모델)
 
 Tensor G5용 `.litertlm`처럼 NPU용으로 미리 컴파일된 파일은 CPU에서 돌지 않아서, 같은 파일로는 CPU 기준선을 만들 수 없습니다(`NO_BASELINE`). 이때 같은 모델의 CPU용 파일을 기준선으로 지정하세요.
@@ -128,6 +160,8 @@ adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
 | `NO_BASELINE` | CPU 기준선이 실패했거나 비정상이라 비교할 수 없음 |
 | `COSINE_DRIFT` | CPU 대비 Cosine `< 0.99`, 또는 출력 크기가 CPU와 다름 |
 | `REFERENCE_MISMATCH` | 참조 `.npz` 대비 Cosine `< 0.99`, 분류 모드에서는 참조 점수와 1위가 다름 (CPU 포함) |
+| `WRONG_ANSWER` | LLM 모드: 내장 프롬프트의 답 검사가 CPU는 통과했는데 이 백엔드는 실패 |
+| `DEGENERATE_OUTPUT` | LLM 모드: 빈 출력, 같은 조각 8번 이상 반복, 깨진 문자(U+FFFD) |
 | `TOP1_FLIP` | 분류 모드: 어느 샘플에서든 1위 클래스가 CPU와 다름 (동점은 제외) |
 | `CPU_FALLBACK_SUSPECTED` | NPU 요청이 끝났지만 출력이 CPU와 원소별 `1e-6` 이내로 같음. LiteRT API는 실제 실행 하드웨어를 알려 주지 않으므로 Logcat으로 확인하세요 |
 | `SLOWER_THAN_CPU` / `PASS` | 정밀도는 정상이고 CPU보다 느림 / 빠름 |

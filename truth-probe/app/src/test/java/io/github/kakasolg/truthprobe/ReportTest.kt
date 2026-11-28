@@ -126,4 +126,24 @@ class ReportTest {
         assertEquals(0.75, j.getJSONArray("results").getJSONObject(1).getDouble("top1VsCpu"), 0.0)
         assertTrue(j.getJSONArray("results").getJSONObject(0).isNull("top1VsCpu"))
     }
+
+    @Test
+    fun llmModeSettingsOmitsTfliteOnlySettings() {
+        val pf = preflight().copy(isLiteRtLm = true, kind = ProbeKind.LLM, inputSource = "4 prompts")
+        val r = TruthProbeReport(
+            device = "d", preflight = pf, config = ProbeConfig(kind = ProbeKind.LLM),
+            results = listOf(
+                ProbeBackendResult(
+                    "CPU (LLM)", ProbeStatus.BASE, 100.0, 50.0, null, null, null, null, 10.0,
+                    ttftMs = 300.0, prefillTps = 60.0, decodeTps = 20.0, answersOk = 1.0,
+                ),
+            ),
+            outputs = emptyMap(),
+        )
+        val md = Report.markdown(r, env)
+        assertTrue(md.contains("LLM (greedy) mode"))
+        assertTrue(md.contains("greedy (max $LLM_MAX_OUTPUT_TOKENS tokens)"))
+        assertFalse(md.contains("CPU 4 threads"))
+        assertFalse(md.contains("p50 of 5 runs"))
+    }
 }

@@ -32,6 +32,7 @@
 * 새 기기나 새 LiteRT 버전에서 **"GPU에서 0벡터/NaN이 터지지 않는지, NPU 요청이 조용히 CPU로 빠진 것으로 보이지 않는지"**를 **권한 0개·오버레이 없이** 순차 계측하는 최소 진단 앱입니다. `.tflite`는 4단계(`CPU 4T` → `GPU Default` → `GPU FP32` → `NPU Explicit`), `.litertlm`은 3단계(`CPU` → `GPU` → `NPU Explicit`)입니다.
 * 실제로 어느 하드웨어에서 돌았는지는 LiteRT API가 알려 주지 않습니다. 그래서 NPU 출력이 CPU 기준선과 소수점 반올림 수준까지 같으면 `CPU_FALLBACK_SUSPECTED`로 표시하고, 최종 확인은 Logcat에 맡깁니다.
 * **실제 입력과 참조 출력:** 합성 입력 대신 실제 입력 `.npz`를 넣고, 원본 PyTorch 등에서 만든 참조 출력 `.npz`와 모든 백엔드(CPU 포함)를 비교할 수 있습니다. 형식은 [`litert-precision-guard`](https://github.com/kakasolg/litert-precision-guard)와 같고, 예시 입력·참조가 [`truth-probe/samples/`](./truth-probe/samples/embeddinggemma-seq256/)에 있습니다.
+* **LLM:** `--es kind llm`으로 `.litertlm` LLM을 백엔드마다 그리디 생성해 내장 프롬프트의 답 검사와 TTFT·prefill·decode 속도를 비교합니다. Gemma 4 E2B에서 Pixel 10 Pro XL GPU(기본 활성화)가 소수 질문에 `11, 1 lottery, 13`이라는 오답을 예외 없이 냈고, FP32 활성화로는 맞았습니다([결과](./truth-probe/README.md#llm-llm-모드)).
 * **분류 모델:** `--es kind classifier`로 출력을 클래스 점수로 비교합니다(top-1 일치·top-5·KL, 정답 라벨이 있으면 정확도). MobileNet V2에서 Fold4 GPU는 CPU보다 약 3배 빠르고 1위도 같았지만, FP16 softmax 확률이 흔들렸습니다(KL 최대 0.31)([결과](./truth-probe/README.md#분류-모델-classifier-모드)).
 * **NPU 전용 파일 검증:** CPU에서 못 도는 NPU용 파일은 같은 모델의 CPU용 파일을 기준선으로 지정해 비교합니다. Pixel 10 Pro XL에서 EmbeddingGemma 2의 Tensor G5 파일이 NPU에서 CPU 대비 약 3배 빠르고 Cos 0.9996으로 맞았습니다([결과](./truth-probe/README.md#실제-모델-embeddinggemma-2-440m-텍스트비전)).
 * **실행 전 확인:** 실행 전에 시그니처·입출력 타입을 읽어, FLOAT32 출력이 없거나 `.npz` 키·크기가 모델과 맞지 않으면 이유를 보여 주고 실행하지 않습니다.

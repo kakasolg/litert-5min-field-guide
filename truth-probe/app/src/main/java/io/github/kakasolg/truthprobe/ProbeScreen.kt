@@ -26,7 +26,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -99,6 +101,13 @@ fun ProbeScreen(c: ProbeController) {
         }
     }
 
+    // Keep the screen on while a probe runs: a locked phone can throttle or pause long LLM runs.
+    val view = LocalView.current
+    DisposableEffect(c.running) {
+        view.keepScreenOn = c.running
+        onDispose { view.keepScreenOn = false }
+    }
+
     // When a run starts, bring the run button and the result cards below it into view.
     val listState = rememberLazyListState()
     // Items: device strip, files, [model check], settings, run bar, ...
@@ -148,7 +157,7 @@ fun ProbeScreen(c: ProbeController) {
             c.error?.let { msg -> item { Banner(Severity.BAD, "Error", msg) } }
             c.report?.let { r -> item { SummaryBanner(r) } }
             if (c.rows.isNotEmpty()) {
-                val maxP50 = c.rows.mapNotNull { it.result?.p50LatencyMs }.maxOrNull() ?: 0.0
+                val maxP50 = c.rows.mapNotNull { it.result?.p50LatencyMs?.takeIf { v -> v.isFinite() } }.maxOrNull() ?: 0.0
                 itemsIndexed(c.rows, key = { i, _ -> i }) { _, row ->
                     StageCard(row, maxP50, hasReference = c.preflight?.referenceSource != null,
                         kind = c.preflight?.kind ?: ProbeKind.EMBEDDING)
@@ -214,8 +223,13 @@ private fun FilesCard(c: ProbeController, browse: (FileSlot) -> Unit) {
             OutlinedTextField(
                 value = c.probeText,
                 onValueChange = { c.probeText = it },
-                label = { Text("Probe text (.litertlm)") },
-                supportingText = { Text("LiteRT-LM tokenizes and embeds this text on every backend") },
+                label = { Text(if (c.kind == ProbeKind.LLM) "Prompt (.litertlm LLM)" else "Probe text (.litertlm)") },
+                supportingText = {
+                    Text(
+                        if (c.kind == ProbeKind.LLM) "Leave the default to use ${LLM_PROMPTS.size} built-in prompts"
+                        else "LiteRT-LM tokenizes and embeds this text on every backend",
+                    )
+                },
                 singleLine = true,
                 enabled = !c.busy,
                 modifier = Modifier.fillMaxWidth(),
@@ -371,7 +385,7 @@ private fun SettingsCard(c: ProbeController) {
                     label = { Text(if (on) "✓ $label" else label) })
             }
         }
-        Text("Output type (.tflite)", style = MaterialTheme.typography.labelLarge)
+        Text("Model type", style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ProbeKind.entries.forEach { k ->
                 val on = c.kind == k
@@ -426,16 +440,18 @@ private fun SummaryBanner(r: TruthProbeReport) {
     val bad = r.results.filter { it.status.severity == Severity.BAD }
     val failed = r.results.filter { it.status.severity == Severity.FAIL }
     val warn = r.results.filter { it.status.severity == Severity.WARN }
-    val fastest = r.results.filter { it.status.severity == Severity.OK }.minByOrNull { it.p50LatencyMs ?: Double.MAX_VALUE }
+    val fastest = r.results.filter { it.status.severity == Severity.OK && it.p50LatencyMs?.isFinite() == true }
+        .minByOrNull { it.p50LatencyMs!! }
     val (sev, title) = when {
         bad.isNotEmpty() -> Severity.BAD to "${bad.size} of ${r.results.size} backends returned wrong output without an error"
         failed.isNotEmpty() -> Severity.FAIL to "${failed.size} backend${if (failed.size > 1) "s" else ""} failed to run"
         warn.isNotEmpty() -> Severity.WARN to "Outputs are correct, with ${warn.size} caveat${if (warn.size > 1) "s" else ""}"
         else -> Severity.OK to "All backends agree"
     }
+    val unit = if (r.preflight.kind == ProbeKind.LLM) "ms/tok" else "ms"
     val detail = buildList {
         if (bad.isNotEmpty()) add("Wrong: " + bad.joinToString { "${it.backendName} (${it.status})" })
-        fastest?.let { add("Fastest correct: ${it.backendName}, ${Report.fmt(it.p50LatencyMs)} ms") }
+        fastest?.let { add("Fastest correct: ${it.backendName}, ${Report.fmt(it.p50LatencyMs)} $unit") }
         add("Inputs: ${r.preflight.inputSource}" + (r.preflight.referenceSource?.let { " · reference: $it" } ?: ""))
     }.joinToString("\n")
     Banner(sev, title, detail)
@@ -488,8 +504,11 @@ private fun StageCard(row: StageRow, maxP50: Double, hasReference: Boolean, kind
                     Text(r.status.meaning, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (r.status.severity != Severity.FAIL) {
-                        LatencyBar(r, maxP50)
+                        LatencyBar(r, maxP50, kind)
                         MetricGrid(r, hasReference, kind)
+                    }
+                    r.sampleText?.let {
+                        Text("“$it”", style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
                     if (r.note.isNotEmpty()) {
                         Text(r.note, style = MaterialTheme.typography.labelSmall, fontFamily = Mono,
@@ -501,16 +520,17 @@ private fun StageCard(row: StageRow, maxP50: Double, hasReference: Boolean, kind
 }
 
 @Composable
-private fun LatencyBar(r: ProbeBackendResult, maxP50: Double) {
-    val p50 = r.p50LatencyMs ?: return
+private fun LatencyBar(r: ProbeBackendResult, maxP50: Double, kind: ProbeKind) {
+    val p50 = r.p50LatencyMs?.takeIf { it.isFinite() } ?: return
     val fraction = if (maxP50 > 0) (p50 / maxP50).toFloat().coerceIn(0.03f, 1f) else 0f
+    val unit = if (kind == ProbeKind.LLM) "ms/tok" else "ms"
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f).height(8.dp).clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
             Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(RoundedCornerShape(4.dp))
                 .background(tone(r.status.severity).content.copy(alpha = 0.8f)))
         }
         Spacer(Modifier.width(10.dp))
-        Text("${Report.fmt(p50)} ms", fontFamily = Mono, fontWeight = FontWeight.SemiBold,
+        Text("${Report.fmt(p50)} $unit", fontFamily = Mono, fontWeight = FontWeight.SemiBold,
             style = MaterialTheme.typography.bodyMedium)
         r.speedVsCpu?.let {
             Text("  ${Report.fmt(it, 2)}×", fontFamily = Mono, style = MaterialTheme.typography.bodySmall,
@@ -531,6 +551,13 @@ private fun MetricGrid(r: ProbeBackendResult, hasReference: Boolean, kind: Probe
             add("max KL" to Report.fmt(r.maxKl, 4))
             r.top1VsReference?.let { add("top-1 vs ref" to pct(it)) }
             r.accuracy?.let { add("accuracy" to pct(it)) }
+        } else if (kind == ProbeKind.LLM) {
+            add("TTFT" to "${Report.fmt(r.ttftMs)} ms")
+            add("prefill" to "${Report.fmt(r.prefillTps)} tok/s")
+            add("decode" to "${Report.fmt(r.decodeTps)} tok/s")
+            add("answers ok" to pct(r.answersOk))
+            add("same chunks" to (r.sameChunks?.toString() ?: "-"))
+            add("text match" to pct(r.textMatch))
         } else {
             add("L2 (min)" to Report.fmt(r.l2Norm, 4))
             add("cos vs CPU" to Report.fmt(r.cosineVsCpu, 4))

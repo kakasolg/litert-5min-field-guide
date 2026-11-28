@@ -4,7 +4,7 @@ plugins {
 }
 
 val litertVersion = "2.3.2"
-val litertLmVersion = "0.18.0"
+val litertLmVersion = "0.19.1"
 
 android {
     namespace = "io.github.kakasolg.truthprobe"

@@ -192,6 +192,8 @@ class VerdictTest {
     fun medianOfOddAndEvenCounts() {
         assertEquals(3.0, Verdict.median(doubleArrayOf(5.0, 1.0, 3.0)), 0.0)
         assertEquals(2.5, Verdict.median(doubleArrayOf(4.0, 1.0, 2.0, 3.0)), 0.0)
+        assertEquals(20.0, Verdict.median(doubleArrayOf(10.0, Double.NaN, 30.0, 20.0)), 0.0)
+        assertTrue(Verdict.median(doubleArrayOf(Double.NaN)).isNaN())
     }
 
     @Test

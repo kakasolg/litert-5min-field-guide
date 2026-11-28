@@ -25,7 +25,12 @@ object Report {
         pf.baselineFile?.let { appendLine("- **CPU baseline model:** `${it.name}` (sha256 `${pf.baselineSha256?.take(12)}`)") }
         appendLine("- **Runtime:** LiteRT `${env.litert}`, LiteRT-LM `${env.litertLm}`")
         appendLine("- **Inputs:** ${pf.inputSource}" + (pf.referenceSource?.let { " · **Reference:** $it" } ?: ""))
-        appendLine("- **Settings:** ${pf.kind.label} mode, CPU ${r.config.threads} threads, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs")
+        val settingsLine = when {
+            pf.kind == ProbeKind.LLM -> "${pf.kind.label} mode, ${r.config.warmupRuns} warm-up, greedy (max $LLM_MAX_OUTPUT_TOKENS tokens)"
+            pf.isLiteRtLm -> "${pf.kind.label} mode, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs"
+            else -> "${pf.kind.label} mode, CPU ${r.config.threads} threads, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs"
+        }
+        appendLine("- **Settings:** $settingsLine")
         appendLine()
         val cols = columns(pf, r.results)
         appendLine("| " + cols.joinToString(" | ") { it.header } + " |")
@@ -50,8 +55,16 @@ object Report {
         add(Column("Backend", ":---") { it.backendName })
         add(Column("Status", ":---:") { "**${it.status}**" })
         add(Column("Init (ms)", "---:") { fmt(it.initMs) })
-        add(Column("p50 (ms)", "---:") { fmt(it.p50LatencyMs) })
-        if (pf.kind == ProbeKind.CLASSIFIER) {
+        // LLM mode: p50 is the median decode time per token.
+        add(Column(if (pf.kind == ProbeKind.LLM) "ms/token" else "p50 (ms)", "---:") { fmt(it.p50LatencyMs) })
+        if (pf.kind == ProbeKind.LLM) {
+            add(Column("TTFT (ms)", "---:") { fmt(it.ttftMs) })
+            add(Column("Prefill tok/s", "---:") { fmt(it.prefillTps) })
+            add(Column("Decode tok/s", "---:") { fmt(it.decodeTps) })
+            add(Column("Answers ok", "---:") { pct(it.answersOk) })
+            add(Column("Same chunks vs CPU", "---:") { it.sameChunks?.toString() ?: "-" })
+            add(Column("Text match", "---:") { pct(it.textMatch) })
+        } else if (pf.kind == ProbeKind.CLASSIFIER) {
             add(Column("Top-1 vs CPU", "---:") { pct(it.top1VsCpu) })
             add(Column("Top-5 overlap", "---:") { pct(it.top5Overlap) })
             add(Column("max KL", "---:") { fmt(it.maxKl, 4) })
@@ -90,6 +103,8 @@ object Report {
             append("\"cosineVsReference\":${num(x.cosineVsReference)},\"speedVsCpu\":${num(x.speedVsCpu)},")
             append("\"top1VsCpu\":${num(x.top1VsCpu)},\"top5Overlap\":${num(x.top5Overlap)},\"maxKl\":${num(x.maxKl)},")
             append("\"top1VsReference\":${num(x.top1VsReference)},\"accuracy\":${num(x.accuracy)},")
+            append("\"ttftMs\":${num(x.ttftMs)},\"prefillTps\":${num(x.prefillTps)},\"decodeTps\":${num(x.decodeTps)},")
+            append("\"sameChunks\":${x.sameChunks ?: "null"},\"textMatch\":${num(x.textMatch)},\"answersOk\":${num(x.answersOk)},")
             append("\"pssDeltaMb\":${num(x.pssDeltaMb)},\"note\":${str(x.note)}}")
         }
         append("]}")
@@ -104,10 +119,26 @@ object Report {
         val dir = File(baseDir, "runs/$stamp").apply { mkdirs() }
         File(dir, "report.md").writeText(markdown(r))
         File(dir, "report.json").writeText(json(r))
+        for ((backend, runs) in r.texts) {
+            File(dir, "outputs_${slug(backend)}.txt").writeText(llmText(runs))
+        }
         for ((backend, arrays) in r.outputs) {
             File(dir, "outputs_${slug(backend)}.npz").outputStream().use { Npz.writeFloat32(it, arrays) }
         }
         return dir
+    }
+
+    /** Prompts and greedy answers of one backend, with the chunk boundaries kept visible as '|'. */
+    fun llmText(runs: List<Verdict.LlmRun>): String = buildString {
+        runs.forEachIndexed { i, r ->
+            appendLine("### Prompt ${i + 1}: ${r.prompt}")
+            appendLine(r.text)
+            appendLine()
+            r.answerOk?.let { appendLine("answer check: ${if (it) "pass" else "FAIL"}") }
+            appendLine("chunks (${r.chunks.size}): " + r.chunks.joinToString("|"))
+            appendLine("ttft ${fmt(r.ttftMs)} ms, prefill ${fmt(r.prefillTps)} tok/s, decode ${fmt(r.decodeTps)} tok/s, ${r.decodeTokens} tokens")
+            appendLine()
+        }
     }
 
     fun slug(s: String): String = s.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_").trim('_')

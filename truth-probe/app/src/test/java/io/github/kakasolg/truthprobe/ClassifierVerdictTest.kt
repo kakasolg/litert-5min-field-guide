@@ -137,8 +137,12 @@ class ClassifierVerdictTest {
     @Test
     fun nanAndZeroAreStillCaught() {
         assertEquals(ProbeStatus.NAN_INF, judge(Stage.GPU_DEFAULT, listOf(floatArrayOf(Float.NaN, 0f, 0f, 0f, 0f, 0f))).status)
-        // All-zero logits give a uniform softmax; that must not pass as a tie with the CPU winner.
-        assertEquals(ProbeStatus.SILENT_ZERO, judge(Stage.GPU_DEFAULT, listOf(FloatArray(6))).status)
+        // All-zero logits give a uniform softmax; that must not pass as a tie with the CPU winner or report 100% accuracy.
+        val zero = judge(Stage.GPU_DEFAULT, listOf(FloatArray(6)), reference = cpu, labels = intArrayOf(2))
+        assertEquals(ProbeStatus.SILENT_ZERO, zero.status)
+        assertNull(zero.top1VsCpu)
+        assertNull(zero.top1VsReference)
+        assertNull(zero.accuracy)
     }
 
     @Test

@@ -5,10 +5,21 @@ import android.util.Log
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
+import com.google.ai.edge.litertlm.ActivationDataType
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.EmbeddingEngine
 import com.google.ai.edge.litertlm.EmbeddingEngineConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.InputData
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
+import com.google.ai.edge.litertlm.SamplerConfig
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.tensorflow.lite.DataType
@@ -31,6 +42,8 @@ enum class ProbeStatus(val severity: Severity, val meaning: String) {
     COSINE_DRIFT(Severity.BAD, "Output differs from CPU (cosine < 0.99, or a different size)."),
     REFERENCE_MISMATCH(Severity.BAD, "Output differs from the reference .npz (cosine < 0.99, or another top-1 class)."),
     TOP1_FLIP(Severity.BAD, "The top-1 class differs from CPU on at least one sample, and no error was raised."),
+    WRONG_ANSWER(Severity.BAD, "A built-in prompt's answer fails its check (e.g. the capital of Korea is not Seoul) where CPU's passes."),
+    DEGENERATE_OUTPUT(Severity.BAD, "Generated text is empty, repeats itself, or contains broken characters, and no error was raised."),
     INIT_FAILED(Severity.FAIL, "The backend could not be created: it threw an exception during setup."),
     RUN_FAILED(Severity.FAIL, "The backend was created, but running the model threw an exception."),
 }
@@ -38,10 +51,10 @@ enum class ProbeStatus(val severity: Severity, val meaning: String) {
 enum class Stage(val tfliteOnly: Boolean = false) {
     CPU, GPU_DEFAULT, GPU_FP32(tfliteOnly = true), NPU;
 
-    fun label(threads: Int, liteRtLm: Boolean): String = when (this) {
-        CPU -> if (liteRtLm) "CPU (EmbeddingEngine)" else "CPU (${threads}T)"
-        GPU_DEFAULT -> if (liteRtLm) "GPU (EmbeddingEngine)" else "GPU (Default/FP16)"
-        GPU_FP32 -> "GPU (FP32 Enforced)"
+    fun label(threads: Int, liteRtLm: Boolean, llm: Boolean = false): String = when (this) {
+        CPU -> if (llm) "CPU (LLM)" else if (liteRtLm) "CPU (EmbeddingEngine)" else "CPU (${threads}T)"
+        GPU_DEFAULT -> if (llm) "GPU (LLM, default activations)" else if (liteRtLm) "GPU (EmbeddingEngine)" else "GPU (Default/FP16)"
+        GPU_FP32 -> if (llm) "GPU (LLM, FP32 activations)" else "GPU (FP32 Enforced)"
         NPU -> "NPU (Explicit)"
     }
 }
@@ -60,6 +73,8 @@ data class ProbeConfig(
 enum class ProbeKind(val label: String) {
     EMBEDDING("Embedding / vector"),
     CLASSIFIER("Classifier"),
+    /** .litertlm only: greedy text generation with LiteRT-LM Engine, compared with CPU, plus speed. */
+    LLM("LLM (greedy)"),
 }
 
 const val DEFAULT_PROBE_TEXT = "LiteRT truth probe deterministic verification text."
@@ -129,6 +144,19 @@ data class ProbeBackendResult(
     val top1VsReference: Double? = null,
     /** Classifier mode only: share of samples whose top-1 equals the reference label. */
     val accuracy: Double? = null,
+    /** LLM mode only: median time to first token over prompts. */
+    val ttftMs: Double? = null,
+    /** LLM mode only: median prefill and decode speed over prompts (tokens per second, LiteRT-LM benchmark). */
+    val prefillTps: Double? = null,
+    val decodeTps: Double? = null,
+    /** LLM mode only: fewest leading stream chunks equal to CPU's, over prompts. */
+    val sameChunks: Int? = null,
+    /** LLM mode only: smallest shared text prefix with CPU, as a share of the longer text, over prompts. */
+    val textMatch: Double? = null,
+    /** LLM mode only: the first prompt's generated text, shortened. */
+    val sampleText: String? = null,
+    /** LLM mode only: share of built-in prompts whose answer passes its check. */
+    val answersOk: Double? = null,
 )
 
 sealed interface ProbeEvent {
@@ -143,7 +171,13 @@ data class TruthProbeReport(
     val results: List<ProbeBackendResult>,
     /** backend name -> output name -> (shape, values); shape gets a leading sample axis when there are several samples. */
     val outputs: Map<String, Map<String, Pair<IntArray, FloatArray>>>,
+    /** LLM mode: backend name -> one greedy run per prompt. */
+    val texts: Map<String, List<Verdict.LlmRun>> = emptyMap(),
 )
+
+/** Fixed prompts for LLM mode (short answers in English and Korean); see [Verdict.BUILTIN_PROMPTS]. */
+val LLM_PROMPTS = Verdict.BUILTIN_PROMPTS.map { it.text }
+const val LLM_MAX_OUTPUT_TOKENS = 64
 
 class ProbeAbortedException(val problems: List<String>) : Exception(problems.joinToString("; "))
 
@@ -206,18 +240,32 @@ class TruthProbeRunner(
         val pf = prepared.preflight
         if (!pf.canRun) throw ProbeAbortedException(pf.problems)
 
-        val stages = stagesFor(pf.isLiteRtLm)
+        val isLlm = pf.kind == ProbeKind.LLM
+        val stages = stagesFor(pf.isLiteRtLm, isLlm)
         var baseline: Baseline? = null
+        var llmBaseline: List<Verdict.LlmRun>? = null
+        val texts = linkedMapOf<String, List<Verdict.LlmRun>>()
         val results = mutableListOf<ProbeBackendResult>()
         val outputs = linkedMapOf<String, Map<String, Pair<IntArray, FloatArray>>>()
 
         for ((index, stage) in stages.withIndex()) {
-            val name = stageName(stage, pf.isLiteRtLm, pf.baselineFile != null)
+            val name = stageName(stage, pf.isLiteRtLm, pf.baselineFile != null, isLlm)
             // With a baseline model, the CPU stage runs that file instead of the model under test.
             val stageFile = if (stage == Stage.CPU && pf.baselineFile != null) pf.baselineFile else modelFile
             onEvent(ProbeEvent.StageStarted(index, name))
+            Log.i("TruthProbe", "stage ${index + 1}/${stages.size} started: $name")
             val pssBefore = currentPssKb()
             val result = try {
+                if (isLlm) {
+                    val (initMs, runs) = measureLlm(stageFile, stage)
+                    val pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0
+                    val verdict = Verdict.judgeLlm(name, stage, initMs, runs, pssDeltaMb, llmBaseline)
+                    if (stage == Stage.CPU && runs.any { Verdict.degenerateReason(it) == null }) llmBaseline = runs
+                    texts[name] = runs
+                    results += verdict
+                    onEvent(ProbeEvent.StageFinished(index, verdict))
+                    continue
+                }
                 val measured = if (pf.isLiteRtLm) measureLiteRtLm(stageFile, stage) else {
                     val spec = if (stageFile == modelFile) pf.spec!! else prepared.baselineSpec!!
                     measureTflite(stageFile, spec, prepared.samples, stage)
@@ -258,14 +306,18 @@ class TruthProbeRunner(
             results += result
             onEvent(ProbeEvent.StageFinished(index, result))
         }
-        TruthProbeReport(device, pf, config, results, outputs)
+        TruthProbeReport(device, pf, config, results, outputs, texts)
     }
 
-    private fun stageName(stage: Stage, liteRtLm: Boolean, hasBaseline: Boolean): String =
-        stage.label(config.threads, liteRtLm) + if (hasBaseline && stage == Stage.CPU) " · baseline file" else ""
+    private fun stageName(stage: Stage, liteRtLm: Boolean, hasBaseline: Boolean, llm: Boolean = false): String =
+        stage.label(config.threads, liteRtLm, llm) + if (hasBaseline && stage == Stage.CPU) " · baseline file" else ""
 
-    private fun stagesFor(liteRtLm: Boolean): List<Stage> =
-        Stage.entries.filter { (it == Stage.CPU || it in config.stages) && !(liteRtLm && it.tfliteOnly) }
+    /** GPU FP32 exists for .tflite (GpuOptions) and for LLMs (activation type), not for EmbeddingEngine. */
+    private fun stagesFor(liteRtLm: Boolean, llm: Boolean = false): List<Stage> =
+        Stage.entries.filter { (it == Stage.CPU || it in config.stages) && !(liteRtLm && !llm && it.tfliteOnly) }
+
+    private fun llmPrompts(): List<Verdict.LlmPrompt> =
+        if (config.text != DEFAULT_PROBE_TEXT) listOf(Verdict.LlmPrompt(config.text, "", null)) else Verdict.BUILTIN_PROMPTS
 
     // ── Preflight: model signature, output types, .npz inputs and reference ──
 
@@ -274,11 +326,17 @@ class TruthProbeRunner(
         val warnings = mutableListOf<String>()
         val notes = mutableListOf<String>()
         val isLiteRtLm = modelFile.name.endsWith(".litertlm", ignoreCase = true)
-        val stageNames = stagesFor(isLiteRtLm).map { stageName(it, isLiteRtLm, baselineModel != null) }
+        val isLlm = isLiteRtLm && config.kind == ProbeKind.LLM
+        val stageNames = stagesFor(isLiteRtLm, isLlm).map { stageName(it, isLiteRtLm, baselineModel != null, isLlm) }
         var baselineSpec: ModelSpec? = null
         var labels: IntArray? = null
         // Class scores only make sense for a .tflite output; .litertlm embeds text.
-        val kind = if (isLiteRtLm) ProbeKind.EMBEDDING else config.kind
+        val kind = when {
+            isLlm -> ProbeKind.LLM
+            isLiteRtLm -> ProbeKind.EMBEDDING
+            config.kind == ProbeKind.LLM -> ProbeKind.EMBEDDING
+            else -> config.kind
+        }
 
         fun result(spec: ModelSpec?, samples: List<Map<String, InputValue>>, source: String, refSource: String?,
                    reference: List<List<FloatArray?>>?) = Prepared(
@@ -307,6 +365,15 @@ class TruthProbeRunner(
         }
 
         if (isLiteRtLm) {
+            if (isLlm) {
+                if (inputsNpz != null || referenceNpz != null) warnings += ".npz inputs and references are not used in LLM mode."
+                val prompts = llmPrompts()
+                notes += "LLM mode: greedy decoding (top-k 1, temperature 0), up to $LLM_MAX_OUTPUT_TOKENS tokens per prompt. " +
+                    "Answers are judged by a simple check per built-in prompt, not by matching CPU text: other " +
+                    "backends usually word the answer differently after a few tokens. Speed comes from LiteRT-LM's benchmark info."
+                notes += "GPU FP32 sets the LLM's activation type to FLOAT32; the default lets LiteRT-LM choose (usually FP16 on GPU)."
+                return result(null, listOf(emptyMap()), "${prompts.size} prompt${if (prompts.size == 1) "" else "s"}", null, null)
+            }
             if (config.kind == ProbeKind.CLASSIFIER) {
                 warnings += "Classifier mode applies to .tflite models only; this .litertlm run compares embeddings."
             }
@@ -367,6 +434,9 @@ class TruthProbeRunner(
         val supportedInputs = setOf(DataType.FLOAT32, DataType.INT32, DataType.INT64, DataType.INT8, DataType.UINT8, DataType.BOOL)
         spec.inputs.filter { it.dataType !in supportedInputs }.forEach {
             problems += "Input '${it.name}' has type ${it.dataType}, which this probe cannot fill."
+        }
+        spec.inputs.filter { it.shape.any { d -> d <= 0 } }.forEach {
+            problems += "Input '${it.name}' has dynamic shape ${it.shapeText}, which this probe cannot allocate."
         }
         if (problems.isNotEmpty()) return result(spec, emptyList(), "-", null, null)
 
@@ -629,6 +699,99 @@ class TruthProbeRunner(
         }
     }
 
+    /** Isolate compiled caches per mode and stage so e.g. GPU default and GPU FP32 cannot reuse each other's cache. */
+    private fun stageCacheDir(mode: String, stage: Stage): File =
+        File(cacheDir, "litertlm/$mode/${stage.name.lowercase(Locale.US)}").apply { mkdirs() }
+
+    /** One engine per backend; each prompt gets a fresh conversation so earlier answers do not leak in. */
+    @OptIn(ExperimentalApi::class)
+    private fun measureLlm(file: File, stage: Stage): Pair<Double, List<Verdict.LlmRun>> {
+        ExperimentalFlags.enableBenchmark = true
+        val backend = when (stage) {
+            Stage.CPU -> Backend.CPU()
+            Stage.GPU_DEFAULT, Stage.GPU_FP32 -> Backend.GPU()
+            Stage.NPU -> Backend.NPU(nativeLibraryDir = nativeLibraryDir)
+        }
+        val t0 = System.nanoTime()
+        val engine = Engine(
+            EngineConfig(
+                modelPath = file.absolutePath,
+                backend = backend,
+                cacheDir = stageCacheDir("llm", stage).absolutePath,
+                // Prompts are short and answers capped; a small KV cache keeps memory down on 8-12 GB phones.
+                maxNumTokens = 1024,
+                activationDataType = if (stage == Stage.GPU_FP32) ActivationDataType.FLOAT32 else null,
+            ),
+        )
+        try {
+            engine.initialize()
+            val initMs = (System.nanoTime() - t0) / 1e6
+            Log.i("TruthProbe", "LLM engine ready on $stage in ${initMs.toInt()} ms")
+            return runPhase {
+                val prompts = llmPrompts()
+                repeat(config.warmupRuns) { generate(engine, prompts[0].text, 8) }
+                initMs to prompts.mapIndexed { i, p ->
+                    generate(engine, p.text, LLM_MAX_OUTPUT_TOKENS).copy(check = p.check).also {
+                        Log.i(
+                            "TruthProbe",
+                            "LLM $stage prompt ${i + 1}/${prompts.size}: ${it.chunks.size} chunks, " +
+                                "ttft ${it.ttftMs.toInt()} ms, decode ${"%.1f".format(Locale.US, it.decodeTps)} tok/s",
+                        )
+                    }
+                }
+            }
+        } finally {
+            runCatching { engine.close() }
+        }
+    }
+
+    @OptIn(ExperimentalApi::class)
+    private fun generate(engine: Engine, prompt: String, maxTokens: Int): Verdict.LlmRun {
+        val conversation = engine.createConversation(
+            ConversationConfig(samplerConfig = SamplerConfig(1, 1.0, 0.0, 0), maxOutputToken = maxTokens),
+        )
+        try {
+            val chunks = mutableListOf<String>()
+            val answer = StringBuilder()
+            val done = CountDownLatch(1)
+            var error: Throwable? = null
+            var firstMs = Double.NaN
+            val t0 = System.nanoTime()
+            conversation.sendMessageAsync(prompt, object : MessageCallback {
+                override fun onMessage(message: Message) {
+                    if (firstMs.isNaN()) firstMs = (System.nanoTime() - t0) / 1e6
+                    val content = message.contents.toString()
+                    val channels = message.channels.values.joinToString("")
+                    // Keep channels in chunks so degenerate loops or diffs there remain visible,
+                    // while answer checks inspect only the final response contents when present.
+                    answer.append(content)
+                    chunks += content + channels
+                }
+                override fun onDone() = done.countDown()
+                override fun onError(throwable: Throwable) {
+                    error = throwable
+                    done.countDown()
+                }
+            })
+            if (!done.await(10, TimeUnit.MINUTES)) error("generation did not finish within 10 minutes")
+            error?.let { throw it }
+            val totalMs = (System.nanoTime() - t0) / 1e6
+            val bench = runCatching { conversation.getBenchmarkInfo() }.getOrNull()
+            return Verdict.LlmRun(
+                prompt = prompt,
+                chunks = chunks,
+                ttftMs = bench?.timeToFirstTokenInSecond?.times(1000) ?: firstMs,
+                prefillTps = bench?.lastPrefillTokensPerSecond ?: Double.NaN,
+                decodeTps = bench?.lastDecodeTokensPerSecond
+                    ?: if (chunks.size > 1) (chunks.size - 1) / ((totalMs - firstMs) / 1000) else Double.NaN,
+                decodeTokens = bench?.lastDecodeTokenCount ?: chunks.size,
+                answerText = answer.toString().takeIf { it.isNotBlank() },
+            )
+        } finally {
+            runCatching { conversation.close() }
+        }
+    }
+
     private fun measureLiteRtLm(modelFile: File, stage: Stage): Measured {
         val backend = when (stage) {
             Stage.CPU -> Backend.CPU()
@@ -642,7 +805,7 @@ class TruthProbeRunner(
                 modelPath = modelFile.absolutePath,
                 backend = backend,
                 visionBackend = backend,
-                cacheDir = cacheDir.absolutePath,
+                cacheDir = stageCacheDir("embedding", stage).absolutePath,
                 // No maxInputLength: the engine picks from the model's own signatures. A fixed 256
                 // fails on models whose longest text signature is shorter (e.g. 128).
             ),
