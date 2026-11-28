@@ -11,3 +11,6 @@ local.properties
 *.tflite
 *.litertlm
 *.npz
+
+# JVM heap dumps from out-of-memory builds
+*.hprof

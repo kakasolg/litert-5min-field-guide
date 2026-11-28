@@ -1,37 +1,85 @@
-# 🛠️ LiteRT Truth Probe (MVP)
+# 🛠️ LiteRT Truth Probe
 
-권한 0개·오버레이 없이 실기기에서 **`CPU (4T)` → `GPU (Default/FP16)` → `GPU (FP32)` → `NPU (Explicit)`** 4단계(`.litertlm`은 `CPU` → `GPU` → `NPU` 3단계)를 순차 계측하고, **Silent Zero(`L2 < 1e-4`), `NaN/Inf`, Cosine 불일치(`< 0.99`), 속도 역전(`SLOWER_THAN_CPU`)**을 자동 판정하는 최소 진단 앱입니다.
+권한 0개·오버레이 없이 실기기에서 **`CPU (4T)` → `GPU (Default/FP16)` → `GPU (FP32)` → `NPU (Explicit)`** 4단계(`.litertlm`은 `CPU` → `GPU` → `NPU` 3단계)를 순차 계측하고, **Silent Zero(`L2 < 1e-4`), `NaN/Inf`, Cosine 불일치(`< 0.99`), 참조 출력 불일치, 속도 역전(`SLOWER_THAN_CPU`)**을 자동 판정하는 진단 앱입니다.
 
-### 판정 규칙
+| 실행 결과 요약 | 결과 카드 |
+| :---: | :---: |
+| <img src="docs/screenshot-summary.png" width="300" alt="한 백엔드가 오류 없이 틀린 출력을 냈다는 요약과 CPU·GPU 결과 카드"> | <img src="docs/screenshot-results.png" width="300" alt="GPU FP32와 NPU 결과 카드, 내보내기 버튼과 저장 폴더"> |
 
-| Status | 뜻 |
-| :--- | :--- |
-| `BASE` | CPU 기준선이 정상(NaN 없음, L2 ≥ `1e-4`). 이 경우에만 뒤 단계를 기준선과 비교합니다 |
-| `NAN_INF` / `SILENT_ZERO` | 출력에 NaN·Inf가 있거나 L2가 `1e-4` 미만 |
-| `NO_BASELINE` | CPU 기준선이 실패했거나 비정상이라 비교할 수 없음 (예전 코드는 이때 `PASS`가 나올 수 있었음) |
-| `COSINE_DRIFT` | CPU 대비 Cosine `< 0.99`, 또는 출력 크기가 CPU와 다름 |
-| `CPU_FALLBACK_SUSPECTED` | NPU 요청이 끝났지만 출력이 CPU와 원소별 `1e-6` 이내로 같음. LiteRT API는 실제 실행 하드웨어를 알려 주지 않으므로 Logcat으로 확인하세요 |
-| `SLOWER_THAN_CPU` / `PASS` | 정밀도는 정상이고 CPU보다 느림 / 빠름 |
-| `INIT_FAILED` | 초기화나 실행 중 예외 (Note에 예외 클래스) |
-
-* 정수 입력은 `[1, 500)` 토큰 ID로 채우고, 텐서 이름에 `mask`가 들어간 입력은 모두 `1`로 채웁니다. 변환기가 이름을 `serving_default_args_N`으로 바꾼 모델에서는 mask를 알아보지 못합니다.
-* `PSS Δ`는 한 프로세스에서 단계를 차례로 돌며 잰 값입니다. 앞 단계가 메모리를 늦게 반납하면 음수가 나올 수 있어(Note에 표시) 단계 사이 메모리 비교용으로는 참고만 하세요.
-* JSON 리포트에서 NaN·Inf 값은 `null`로 씁니다.
+<sub>Pixel 10 Pro XL, `embeddinggemma-300M_seq256_mixed-precision.tflite`, 실제 입력 8개와 참조 출력(`samples/embeddinggemma-seq256/`).</sub>
 
 ## 1분 실행 (모델 파일은 리포지토리에 포함되지 않습니다)
 
-1. 테스트할 `.tflite` 또는 `.litertlm` 파일을 기기 `/data/local/tmp/`(또는 `app/src/main/assets/`)에 배치합니다:
+1. 테스트할 `.tflite` 또는 `.litertlm` 파일을 기기에 넣습니다. 앱의 **Browse** 버튼으로 기기 안 파일을 골라도 됩니다(앱 캐시로 복사, 저장소 권한 불필요).
    ```bash
    adb push your_model.tflite /data/local/tmp/model.tflite
    ```
-2. 앱 빌드·설치 후 ADB 인텐트로 자동 프로브를 실행하고 Logcat(`TruthProbe`)에서 Markdown/JSON 리포트를 확인합니다:
+2. 앱에서 **Check model** → **Run probe**를 누르거나, ADB 인텐트로 자동 실행합니다:
    ```bash
    adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
      --es model_path /data/local/tmp/model.tflite --ez auto_run true
    adb logcat -s TruthProbe
    ```
+3. Logcat에 Markdown 표, `JSON: {...}`, `SAVED: <폴더>`가 찍힙니다. 저장 폴더에는 `report.md`, `report.json`, 백엔드별 출력 `outputs_<backend>.npz`가 있습니다:
+   ```bash
+   adb pull /sdcard/Android/data/io.github.kakasolg.truthprobe/files/runs/
+   ```
+
+| 인텐트 extra | 뜻 |
+| :--- | :--- |
+| `--es model_path` | 모델 경로 (`.tflite` / `.litertlm`) |
+| `--es inputs_npz` | 실제 입력 `.npz` (생략하면 합성 입력) |
+| `--es reference_npz` | 참조 출력 `.npz` (`inputs_npz`가 있어야 함) |
+| `--ei threads` / `--ei runs` | CPU 스레드 수(기본 4) / p50을 잴 반복 횟수(기본 5) |
+| `--ez auto_run true` | 바로 실행 |
 
 > 테스트 모델 다운로드/변환 및 Android Studio Gradle 빌드 세팅이 필요하다면 [AI 위임 프롬프트 모음](../ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)을 사용하세요.
+
+## 실제 입력과 참조 출력 (`.npz`)
+
+합성 입력은 "수치가 깨졌는가"만 봅니다. 실제 문장에서 결과가 맞는지 보려면 실제 입력과, 믿을 수 있는 곳에서 만든 참조 출력을 넣으세요. 형식은 [`litert-precision-guard`](https://github.com/kakasolg/litert-precision-guard)의 `--inputs` / `--reference`와 같습니다.
+
+* **키:** 입력 `.npz`의 키는 시그니처 입력 이름, 참조 `.npz`의 키는 시그니처 출력 이름입니다(텐서 이름도 됩니다). 양쪽에 배열이 하나씩뿐이면 이름이 달라도 됩니다.
+* **여러 샘플:** 맨 앞에 샘플 축을 붙이면 됩니다. 입력이 `[1, 256]`이면 `[8, 256]` 또는 `[8, 1, 256]`으로 8개 샘플을 돌리고, 참조도 `[8, 768]`처럼 샘플 수를 맞춥니다. Cosine은 샘플마다 재고 가장 나쁜 값을 표시합니다.
+* **dtype:** 정수 입력에는 정수 배열(int32/int64 등은 변환), 실수 입력에는 실수 배열을 넣습니다. 지원: `int8~64`, `uint8~64`, `bool`, `float16/32/64`, C 순서·리틀엔디언.
+* **참조 비교:** CPU를 포함한 모든 백엔드를 참조와 비교합니다(`Cos vs Ref`). CPU부터 참조와 다르면 `REFERENCE_MISMATCH`이고, 이때는 변환이나 모델 자체가 틀렸을 가능성이 큽니다.
+* **예시:** [`samples/embeddinggemma-seq256/`](./samples/embeddinggemma-seq256/)에 한국어·영어 문장 8개의 입력과 참조가 있습니다. 참조는 같은 `.tflite`를 데스크톱 LiteRT CPU로 돌린 값이라 기기별 오류는 잡지만 변환 오류는 못 잡습니다. 변환까지 확인하려면 원본 PyTorch 출력을 쓰세요. [`make_npz.py`](./samples/embeddinggemma-seq256/make_npz.py)로 다시 만들 수 있습니다.
+  ```bash
+  adb push samples/embeddinggemma-seq256/inputs.npz /data/local/tmp/tp_inputs.npz
+  adb push samples/embeddinggemma-seq256/reference.npz /data/local/tmp/tp_reference.npz
+  adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
+    --es model_path /data/local/tmp/embeddinggemma-300M_seq256_mixed-precision.tflite \
+    --es inputs_npz /data/local/tmp/tp_inputs.npz --es reference_npz /data/local/tmp/tp_reference.npz \
+    --ez auto_run true
+  ```
+* **기기 출력 재검증:** 저장된 `outputs_<backend>.npz`는 호스트에서 `litert-precision-guard --outputs outputs_gpu_fp32_enforced.npz --reference reference.npz`로 다시 볼 수 있습니다.
+
+## 실행 전 확인 (Model check)
+
+실행 전에 모델을 열어 아래를 확인하고, 문제가 있으면 실행하지 않습니다.
+
+* **출력 타입:** FLOAT32 출력만 비교합니다. 정수(양자화) 출력은 "skipped"로 표시하고, FLOAT32 출력이 하나도 없으면 실행을 막습니다. 0벡터·NaN·cosine 검사는 실수 출력이 있어야 의미가 있기 때문입니다.
+* **입력 타입:** `FLOAT32`, `INT32`, `INT64`, `INT8`, `UINT8`, `BOOL`만 채울 수 있습니다.
+* **`.npz` 맞춤:** 키가 없거나, 원소 수가 입력 크기의 배수가 아니거나, 샘플 수가 입력마다 다르거나, 참조 크기가 출력×샘플 수와 다르면 실행 전에 알려 줍니다.
+* **시그니처:** 첫 시그니처를 쓰고, 입력·출력 버퍼를 이름으로 묶어 텐서 순서가 달라도 섞이지 않습니다. 시그니처가 없는 모델은 순서대로 묶고 경고합니다.
+* 모델 크기와 SHA-256 앞 12자리를 리포트에 남깁니다.
+
+## 판정 규칙
+
+| Status | 뜻 |
+| :--- | :--- |
+| `BASE` | CPU 기준선이 정상(NaN 없음, L2 ≥ `1e-4`). 이 경우에만 뒤 단계를 기준선과 비교합니다 |
+| `NAN_INF` / `SILENT_ZERO` | 출력에 NaN·Inf가 있거나, CPU 출력은 0이 아닌데 L2가 `1e-4` 미만 |
+| `NO_BASELINE` | CPU 기준선이 실패했거나 비정상이라 비교할 수 없음 |
+| `COSINE_DRIFT` | CPU 대비 Cosine `< 0.99`, 또는 출력 크기가 CPU와 다름 |
+| `REFERENCE_MISMATCH` | 참조 `.npz` 대비 Cosine `< 0.99` (CPU 포함) |
+| `CPU_FALLBACK_SUSPECTED` | NPU 요청이 끝났지만 출력이 CPU와 원소별 `1e-6` 이내로 같음. LiteRT API는 실제 실행 하드웨어를 알려 주지 않으므로 Logcat으로 확인하세요 |
+| `SLOWER_THAN_CPU` / `PASS` | 정밀도는 정상이고 CPU보다 느림 / 빠름 |
+| `INIT_FAILED` | 초기화나 실행 중 예외 (Note에 예외 클래스와 메시지) |
+
+* 합성 입력: 정수 입력은 `[1, 500)` 토큰 ID로 채우고, 이름에 `mask`가 들어간 입력은 모두 `1`로 채웁니다. 변환기가 이름을 `serving_default_args_N`으로 바꾼 모델에서는 mask를 알아보지 못하니 실제 입력 `.npz`를 쓰세요.
+* `PSS Δ`는 한 프로세스에서 단계를 차례로 돌며 잰 값입니다. 앞 단계가 메모리를 늦게 반납하면 음수가 나올 수 있어(Note에 표시) 단계 사이 메모리 비교용으로는 참고만 하세요.
+* JSON 리포트에서 NaN·Inf 값은 `null`로 씁니다.
 
 ## 📊 실측 리포트 비교 (`embeddinggemma-300M_seq256_mixed-precision.tflite`, LiteRT `2.3.2`)
 
@@ -59,5 +107,6 @@
 * **GPU 침묵 실패 패턴 분기:** 기본 GPU(FP16)는 크래시 없이 PowerVR에서 **`SILENT_ZERO` (`L2 0.0000`)**, Adreno 730에서 **`NAN_INF` (`80.8 ms`로 빨라 보이지만 출력 전원 `NaN`)**으로 붕괴합니다.
 * **GPU FP32 정밀도 복구 시 속도 역전 & 메모리 폭증:** `FP32` 강제 시 정밀도는 복구(`Cos 0.9965`)되지만 4스레드 CPU 대비 Pixel **`0.32x` (`269.4 ms`, +502.1 MB)**, Fold4 **`0.77x` (`132.8 ms`, +1,237.7 MB)**로 양쪽 모두 느려집니다.
 * **NPU Explicit는 CPU 폴백으로 보임:** 양 기기 모두 예외 없이 끝났지만 출력이 CPU와 같아(`Cos 1.0000`, 원소별 차이 `1e-6` 이내) `CPU_FALLBACK_SUSPECTED`로 판정됐고, 더 느렸습니다(`173.3 ms` / `226.5 ms`, `0.45x~0.49x`). Fold4는 같은 실행의 Logcat에 `[npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.` 경고가 남아 폴백이 로그로도 확인됩니다. Pixel은 로그를 읽을 때 버퍼가 이미 밀려 해당 줄을 확인하지 못했습니다. 이 앱에는 Google Tensor용 NPU 런타임(`litert-npu-runtime-google-tensor`)만 들어 있어서, Fold4(Snapdragon)에서는 처음부터 NPU를 쓸 수 없는 구성입니다.
+* **실제 입력으로 다시 재면:** [`samples/embeddinggemma-seq256/`](./samples/embeddinggemma-seq256/)의 문장 8개와 참조로 두 기기에서 돌려도 판정은 같습니다. 다만 GPU FP32의 CPU 대비 Cosine이 합성 입력의 `0.9965`가 아니라 `0.9988`로 나옵니다(참조 대비 `0.9990`, 두 기기 같음). 원본 저장소가 실제 입력으로 잰 `0.9988~0.9993`과 맞습니다. 기기 CPU 출력도 데스크톱 CPU 참조와 `0.9986`으로 일치했습니다(2026-11-28).
 * Pixel NPU 행의 `PSS Δ -589.1`은 앞 GPU 단계가 메모리를 늦게 반납한 영향으로 보입니다(같은 프로세스에서 순차 측정).
 * OpenCL GPU 타이밍은 `readFloat()` 동기화까지 포함해 계측합니다.

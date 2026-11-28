@@ -31,7 +31,9 @@
 
 * 새 기기나 새 LiteRT 버전에서 **"GPU에서 0벡터/NaN이 터지지 않는지, NPU 요청이 조용히 CPU로 빠진 것으로 보이지 않는지"**를 **권한 0개·오버레이 없이** 순차 계측하는 최소 진단 앱입니다. `.tflite`는 4단계(`CPU 4T` → `GPU Default` → `GPU FP32` → `NPU Explicit`), `.litertlm`은 3단계(`CPU` → `GPU` → `NPU Explicit`)입니다.
 * 실제로 어느 하드웨어에서 돌았는지는 LiteRT API가 알려 주지 않습니다. 그래서 NPU 출력이 CPU 기준선과 소수점 반올림 수준까지 같으면 `CPU_FALLBACK_SUSPECTED`로 표시하고, 최종 확인은 Logcat에 맡깁니다.
-* [`TruthProbeRunner.kt`](./truth-probe/app/src/main/java/io/github/kakasolg/truthprobe/TruthProbeRunner.kt)가 `Init`, `p50`, `L2 Norm`, `Cosine vs CPU`, `PSS Δ`를 자동 판정하고, [`MainActivity.kt`](./truth-probe/app/src/main/java/io/github/kakasolg/truthprobe/MainActivity.kt)에서 GitHub Issue용 Markdown 표 복사 및 `adb shell am start ... --ez auto_run true` CLI 자동화를 지원합니다.
+* **실제 입력과 참조 출력:** 합성 입력 대신 실제 입력 `.npz`를 넣고, 원본 PyTorch 등에서 만든 참조 출력 `.npz`와 모든 백엔드(CPU 포함)를 비교할 수 있습니다. 형식은 [`litert-precision-guard`](https://github.com/kakasolg/litert-precision-guard)와 같고, 예시 입력·참조가 [`truth-probe/samples/`](./truth-probe/samples/embeddinggemma-seq256/)에 있습니다.
+* **실행 전 확인:** 실행 전에 시그니처·입출력 타입을 읽어, FLOAT32 출력이 없거나 `.npz` 키·크기가 모델과 맞지 않으면 이유를 보여 주고 실행하지 않습니다.
+* [`TruthProbeRunner.kt`](./truth-probe/app/src/main/java/io/github/kakasolg/truthprobe/TruthProbeRunner.kt)가 `Init`, `p50`, `L2 Norm`, `Cosine vs CPU/Ref`, `PSS Δ`를 판정합니다. 앱 화면은 결과 카드·요약 배너로 보여 주고, Markdown 복사·JSON 공유, `report.md`/`report.json`/백엔드별 출력 `.npz` 저장, `adb shell am start ... --ez auto_run true` CLI 자동화를 지원합니다([사용법](./truth-probe/README.md)).
 * **양대 칩셋 실측 요약** (`embeddinggemma-300M` seq256, LiteRT `2.3.2`):
   * **Pixel 10 Pro XL (Tensor G5 / PowerVR):** `CPU 4T` **85.7 ms** vs `GPU FP16` **SILENT_ZERO** (`L2 0.0000`) vs `GPU FP32` **269.4 ms** (`0.32x`)
   * **Galaxy Z Fold4 (Snapdragon 8+ Gen 1 / Adreno 730):** `CPU 4T` **102.5 ms** vs `GPU FP16` **NAN_INF** (`80.8 ms`, 출력 `NaN`) vs `GPU FP32` **132.8 ms** (`0.77x`, PSS `+1,237.7 MB`)
