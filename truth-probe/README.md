@@ -31,6 +31,8 @@
 | `--es inputs_npz` | 실제 입력 `.npz` (생략하면 합성 입력) |
 | `--es reference_npz` | 참조 출력 `.npz` (`inputs_npz`가 있어야 함) |
 | `--ei threads` / `--ei runs` | CPU 스레드 수(기본 4) / p50을 잴 반복 횟수(기본 5) |
+| `--es baseline_model` | CPU 단계만 이 파일로 돌림 (NPU 전용 모델 파일을 검증할 때. 아래 참고) |
+| `--es text` | `.litertlm` 모델이 임베딩할 문장 (기본값은 영어 한 문장) |
 | `--ez auto_run true` | 바로 실행 |
 
 > 테스트 모델 다운로드/변환 및 Android Studio Gradle 빌드 세팅이 필요하다면 [AI 위임 프롬프트 모음](../ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)을 사용하세요.
@@ -64,6 +66,21 @@
 * **시그니처:** 첫 시그니처를 쓰고, 입력·출력 버퍼를 이름으로 묶어 텐서 순서가 달라도 섞이지 않습니다. 시그니처가 없는 모델은 순서대로 묶고 경고합니다.
 * 모델 크기와 SHA-256 앞 12자리를 리포트에 남깁니다.
 
+## NPU 전용 모델 파일 검증 (CPU 기준선 모델)
+
+Tensor G5용 `.litertlm`처럼 NPU용으로 미리 컴파일된 파일은 CPU에서 돌지 않아서, 같은 파일로는 CPU 기준선을 만들 수 없습니다(`NO_BASELINE`). 이때 같은 모델의 CPU용 파일을 기준선으로 지정하세요.
+
+```bash
+adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
+  --es model_path /data/local/tmp/embeddinggemma-2-text-vision-440m_Google_Tensor_G5.litertlm \
+  --es baseline_model /data/local/tmp/embeddinggemma-2-text-vision-440m.litertlm \
+  --ez auto_run true
+```
+
+* CPU 단계 이름에 `· baseline file`이 붙고, 리포트에 기준선 파일 이름과 SHA-256이 남습니다.
+* 기준선은 모델과 형식이 같아야 합니다(`.tflite`끼리, `.litertlm`끼리). `.tflite`는 입력 이름·타입·모양과 FLOAT32 출력 이름·모양까지 같아야 하며, 다르면 이유를 보여 주고 실행하지 않습니다.
+* 두 파일이 다르게 변환·양자화됐을 수 있으므로, 기준선과의 Cosine은 "같은 파일 CPU 대비"보다 조금 낮을 수 있습니다.
+
 ## 판정 규칙
 
 | Status | 뜻 |
@@ -75,11 +92,44 @@
 | `REFERENCE_MISMATCH` | 참조 `.npz` 대비 Cosine `< 0.99` (CPU 포함) |
 | `CPU_FALLBACK_SUSPECTED` | NPU 요청이 끝났지만 출력이 CPU와 원소별 `1e-6` 이내로 같음. LiteRT API는 실제 실행 하드웨어를 알려 주지 않으므로 Logcat으로 확인하세요 |
 | `SLOWER_THAN_CPU` / `PASS` | 정밀도는 정상이고 CPU보다 느림 / 빠름 |
-| `INIT_FAILED` | 초기화나 실행 중 예외 (Note에 예외 클래스와 메시지) |
+| `INIT_FAILED` | 백엔드를 만드는 중 예외 (Note에 예외 클래스와 메시지) |
+| `RUN_FAILED` | 백엔드는 만들어졌지만 모델 실행 중 예외 |
 
 * 합성 입력: 정수 입력은 `[1, 500)` 토큰 ID로 채우고, 이름에 `mask`가 들어간 입력은 모두 `1`로 채웁니다. 변환기가 이름을 `serving_default_args_N`으로 바꾼 모델에서는 mask를 알아보지 못하니 실제 입력 `.npz`를 쓰세요.
 * `PSS Δ`는 한 프로세스에서 단계를 차례로 돌며 잰 값입니다. 앞 단계가 메모리를 늦게 반납하면 음수가 나올 수 있어(Note에 표시) 단계 사이 메모리 비교용으로는 참고만 하세요.
 * JSON 리포트에서 NaN·Inf 값은 `null`로 씁니다.
+
+## `.litertlm` 경로 (LiteRT-LM `EmbeddingEngine`)
+
+`.litertlm` 모델은 LiteRT-LM이 토크나이저까지 들고 있어서, `.npz` 대신 문장(`--es text` 또는 화면의 *Probe text*)을 넣으면 `CPU` → `GPU` → `NPU (Explicit)` 순서로 임베딩합니다.
+
+* `maxInputLength`를 고정하지 않고 모델 시그니처에서 고르게 둡니다. 예전처럼 256으로 고정하면 가장 긴 시그니처가 128인 모델에서 `Requested target capacity (256) exceeds maximum available signature length (128)`로 초기화가 실패합니다.
+* **기기 확인 (2026-11-28):** 실제 임베딩 모델은 없어서 LiteRT-LM 저장소의 테스트 모델 `runtime/testdata/test_embedding.litertlm`(2.1 MB)로 경로만 확인했습니다. 이 모델은 어휘가 아주 작아 업스트림 테스트도 `'s` 같은 짧은 입력을 씁니다. 기본 영어 문장을 넣으면 세 백엔드 모두 `RUN_FAILED`(`embedding_lookup_text.cc:76 Failed to invoke the compiled model`)가 납니다.
+
+| 입력 문장 `'s` | Pixel 10 Pro XL | Galaxy Z Fold4 |
+| :--- | :---: | :---: |
+| CPU (EmbeddingEngine) | `BASE` | `BASE` |
+| GPU (EmbeddingEngine) | `SLOWER_THAN_CPU` (Cos 1.0000) | `SLOWER_THAN_CPU` (Cos 1.0000) |
+| NPU (Explicit) | `CPU_FALLBACK_SUSPECTED` | `CPU_FALLBACK_SUSPECTED` |
+
+  두 기기 모두 NPU 단계에서 `kLiteRtStatusErrorNotFound` 경고가 남았습니다. 테스트 모델이라 지연시간(1 ms 미만)과 품질은 의미가 없고, 경로가 끝까지 도는지만 본 결과입니다. 
+
+### 실제 모델: EmbeddingGemma 2 (440M, 텍스트·비전)
+
+[`litert-community/embeddinggemma-2-text-vision-440m-litert-lm`](https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm)의 고정 리비전 `e301f74`에서 받은 두 파일로 돌렸습니다(SHA-256은 [`pixel-litert-embedding-example`의 재현 문서](https://github.com/kakasolg/pixel-litert-embedding-example/blob/main/docs/reproduce.md) 값과 일치). 입력은 기본 영어 문장 한 개, 2026-11-28.
+
+| 파일 · 기기 | CPU | GPU | NPU (Explicit) |
+| :--- | :--- | :--- | :--- |
+| CPU용 파일 · Pixel 10 Pro XL | `BASE` 62.6 ms | `SLOWER_THAN_CPU` 112.2 ms, Cos 0.9979 | `INIT_FAILED` (비전 인코더에 delegate 적용 실패) |
+| CPU용 파일 · Galaxy Z Fold4 | `BASE` 58.6 ms | `PASS` 57.9 ms, Cos 0.9975 | `RUN_FAILED` |
+| Tensor G5용 파일 · Pixel 10 Pro XL | `RUN_FAILED` (`DISPATCH_OP`를 CPU가 못 돌림) | `INIT_FAILED` | `NO_BASELINE` **20.8 ms**, L2 1.0000 |
+| Tensor G5용 파일 + 기준선 CPU용 파일 · Pixel 10 Pro XL | `BASE` 57.7 ms (CPU용 파일) | `INIT_FAILED` | **`PASS` 19.6 ms, Cos 0.9996, 2.95x** |
+
+* **GPU는 정상:** EmbeddingGemma 300M `.tflite`와 달리, 이 `.litertlm` 모델은 PowerVR·Adreno 모두 GPU 출력이 CPU와 맞았습니다(Cos 0.9975~0.9979). Pixel에서는 CPU보다 느렸고, Fold4에서는 거의 같았습니다.
+* **NPU는 전용 파일에서만 돕니다:** CPU용 파일로 NPU를 요청하면 조용히 폴백하지 않고 예외가 납니다. Tensor G5용 파일은 반대로 NPU에서만 돌아서, 같은 파일로는 CPU 기준선이 없어 `NO_BASELINE`이 됩니다.
+* **기준선 모델로 해결:** `--es baseline_model`(화면의 *CPU baseline model*)에 CPU용 파일을 주면 CPU 단계만 그 파일로 돌리고, GPU·NPU는 G5 파일로 돌려 자동 비교합니다. 그러면 G5 파일의 NPU 벡터가 CPU용 파일의 CPU 벡터와 **Cos 0.9996**(최대 원소 차이 0.0037, 저장된 `outputs_*.npz`로 따로 계산해도 같음)으로 `PASS`가 됩니다. 비트 단위로 같지 않으니 CPU 폴백이 아니라 다른 연산 경로(NPU로 추정)에서 나온 값이고, CPU보다 약 3배 빨랐습니다(20.8 ms vs 62.6 ms). 실제 실행 하드웨어는 API로 확인되지 않습니다.
+* **로그:** G5 파일의 NPU 단계에서 `libedgetpu_client: Compile failed, error code 16, message: Current application should not be allowed to access EdgeTPU.`가 남았지만 텍스트 임베딩은 끝까지 나왔습니다. 모델의 어느 부분 컴파일이 실패한 것인지는 확인하지 못했습니다.
+* 지연시간은 문장 한 개, 5회 중앙값입니다. 실제 문장 여러 개로 잰 값이 아닙니다.
 
 ## 📊 실측 리포트 비교 (`embeddinggemma-300M_seq256_mixed-precision.tflite`, LiteRT `2.3.2`)
 
@@ -106,7 +156,7 @@
 ### 양대 칩셋 핵심 요약
 * **GPU 침묵 실패 패턴 분기:** 기본 GPU(FP16)는 크래시 없이 PowerVR에서 **`SILENT_ZERO` (`L2 0.0000`)**, Adreno 730에서 **`NAN_INF` (`80.8 ms`로 빨라 보이지만 출력 전원 `NaN`)**으로 붕괴합니다.
 * **GPU FP32 정밀도 복구 시 속도 역전 & 메모리 폭증:** `FP32` 강제 시 정밀도는 복구(`Cos 0.9965`)되지만 4스레드 CPU 대비 Pixel **`0.32x` (`269.4 ms`, +502.1 MB)**, Fold4 **`0.77x` (`132.8 ms`, +1,237.7 MB)**로 양쪽 모두 느려집니다.
-* **NPU Explicit는 CPU 폴백으로 보임:** 양 기기 모두 예외 없이 끝났지만 출력이 CPU와 같아(`Cos 1.0000`, 원소별 차이 `1e-6` 이내) `CPU_FALLBACK_SUSPECTED`로 판정됐고, 더 느렸습니다(`173.3 ms` / `226.5 ms`, `0.45x~0.49x`). Fold4는 같은 실행의 Logcat에 `[npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.` 경고가 남아 폴백이 로그로도 확인됩니다. Pixel은 로그를 읽을 때 버퍼가 이미 밀려 해당 줄을 확인하지 못했습니다. 이 앱에는 Google Tensor용 NPU 런타임(`litert-npu-runtime-google-tensor`)만 들어 있어서, Fold4(Snapdragon)에서는 처음부터 NPU를 쓸 수 없는 구성입니다.
+* **NPU Explicit는 CPU 폴백으로 보임:** 양 기기 모두 예외 없이 끝났지만 출력이 CPU와 같아(`Cos 1.0000`, 원소별 차이 `1e-6` 이내) `CPU_FALLBACK_SUSPECTED`로 판정됐고, 더 느렸습니다(`173.3 ms` / `226.5 ms`, `0.45x~0.49x`). 두 기기 모두 Logcat에 `[npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.` 경고가 남아 폴백이 로그로도 확인됩니다(Fold4는 표의 실행에서, Pixel은 2026-11-28 재실행에서 확인). 이 앱에는 Google Tensor용 NPU 런타임(`litert-npu-runtime-google-tensor`)만 들어 있어서, Fold4(Snapdragon)에서는 처음부터 NPU를 쓸 수 없는 구성입니다.
 * **실제 입력으로 다시 재면:** [`samples/embeddinggemma-seq256/`](./samples/embeddinggemma-seq256/)의 문장 8개와 참조로 두 기기에서 돌려도 판정은 같습니다. 다만 GPU FP32의 CPU 대비 Cosine이 합성 입력의 `0.9965`가 아니라 `0.9988`로 나옵니다(참조 대비 `0.9990`, 두 기기 같음). 원본 저장소가 실제 입력으로 잰 `0.9988~0.9993`과 맞습니다. 기기 CPU 출력도 데스크톱 CPU 참조와 `0.9986`으로 일치했습니다(2026-11-28).
 * Pixel NPU 행의 `PSS Δ -589.1`은 앞 GPU 단계가 메모리를 늦게 반납한 영향으로 보입니다(같은 프로세스에서 순차 측정).
 * OpenCL GPU 타이밍은 `readFloat()` 동기화까지 포함해 계측합니다.

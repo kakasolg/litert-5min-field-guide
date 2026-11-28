@@ -14,6 +14,7 @@ object Report {
         appendLine("### LiteRT Truth Probe Report")
         appendLine("- **Device:** `${r.device}` (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
         appendLine("- **Model:** `${pf.modelFile.name}` (${mb(pf.sizeBytes)}, sha256 `${pf.sha256.take(12)}`)")
+        pf.baselineFile?.let { appendLine("- **CPU baseline model:** `${it.name}` (sha256 `${pf.baselineSha256?.take(12)}`)") }
         appendLine("- **Runtime:** LiteRT `${BuildConfig.LITERT_VERSION}`, LiteRT-LM `${BuildConfig.LITERTLM_VERSION}`")
         appendLine("- **Inputs:** ${pf.inputSource}" + (pf.referenceSource?.let { " · **Reference:** $it" } ?: ""))
         appendLine("- **Settings:** CPU ${r.config.threads} threads, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs")
@@ -42,6 +43,8 @@ object Report {
         append("\"device\":${str(r.device)},\"api\":${Build.VERSION.SDK_INT},\"android\":${str(Build.VERSION.RELEASE)},")
         append("\"litert\":${str(BuildConfig.LITERT_VERSION)},\"litertlm\":${str(BuildConfig.LITERTLM_VERSION)},")
         append("\"model\":${str(pf.modelFile.name)},\"modelBytes\":${pf.sizeBytes},\"modelSha256\":${str(pf.sha256)},")
+        append("\"baselineModel\":${pf.baselineFile?.let { str(it.name) } ?: "null"},")
+        append("\"baselineSha256\":${pf.baselineSha256?.let { str(it) } ?: "null"},")
         append("\"signature\":${pf.spec?.signatureKey?.let { str(it) } ?: "null"},")
         append("\"inputs\":${str(pf.inputSource)},\"reference\":${pf.referenceSource?.let { str(it) } ?: "null"},")
         append("\"samples\":${pf.sampleCount},")

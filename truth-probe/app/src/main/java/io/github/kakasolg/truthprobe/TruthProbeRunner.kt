@@ -1,6 +1,7 @@
 package io.github.kakasolg.truthprobe
 
 import android.os.Debug
+import android.util.Log
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
@@ -31,7 +32,8 @@ enum class ProbeStatus(val severity: Severity, val meaning: String) {
     SILENT_ZERO(Severity.BAD, "Output is all zeros (L2 < 1e-4), and no error was raised."),
     COSINE_DRIFT(Severity.BAD, "Output differs from CPU (cosine < 0.99, or a different size)."),
     REFERENCE_MISMATCH(Severity.BAD, "Output differs from the reference .npz (cosine < 0.99)."),
-    INIT_FAILED(Severity.FAIL, "The backend threw an exception."),
+    INIT_FAILED(Severity.FAIL, "The backend could not be created: it threw an exception during setup."),
+    RUN_FAILED(Severity.FAIL, "The backend was created, but running the model threw an exception."),
 }
 
 enum class Stage(val tfliteOnly: Boolean = false) {
@@ -50,7 +52,11 @@ data class ProbeConfig(
     val warmupRuns: Int = 1,
     val measureRuns: Int = 5,
     val stages: Set<Stage> = Stage.entries.toSet(),
+    /** Text embedded by the .litertlm (LiteRT-LM EmbeddingEngine) path. */
+    val text: String = DEFAULT_PROBE_TEXT,
 )
+
+const val DEFAULT_PROBE_TEXT = "LiteRT truth probe deterministic verification text."
 
 data class TensorInfo(val name: String, val tensorName: String, val dataType: DataType, val shape: IntArray) {
     val numElements: Int get() = shape.fold(1) { acc, d -> acc * d }
@@ -72,6 +78,9 @@ data class Preflight(
     val sampleCount: Int,
     val inputSource: String,
     val referenceSource: String?,
+    /** Optional second model whose CPU output is the yardstick (e.g. the CPU file next to an NPU-only file). */
+    val baselineFile: File?,
+    val baselineSha256: String?,
     val stageNames: List<String>,
     val problems: List<String>,
     val warnings: List<String>,
@@ -127,7 +136,6 @@ class TruthProbeRunner(
         const val MIN_COSINE = 0.99
         private const val CPU_MATCH_MAX_ABS_DIFF = 1e-6
         private const val DETERMINISTIC_SEED = 42
-        private const val PROBE_TEXT = "LiteRT truth probe deterministic verification text."
 
         /** path|size|mtime -> sha256, so checking a model twice does not hash 100+ MB twice. */
         private val shaCache = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -143,6 +151,8 @@ class TruthProbeRunner(
 
     private class Prepared(
         val preflight: Preflight,
+        /** Signature of the baseline .tflite (same tensors as the model, possibly another signature key). */
+        val baselineSpec: ModelSpec?,
         /** [sample] -> input name -> value */
         val samples: List<Map<String, InputValue>>,
         /** [sample][compared output] -> expected values, or null when that output has no reference */
@@ -152,17 +162,18 @@ class TruthProbeRunner(
     /** [sample][compared output] */
     private class Baseline(val outputs: List<List<FloatArray>>, val p50Ms: Double)
 
-    suspend fun preflight(modelFile: File, inputsNpz: File?, referenceNpz: File?): Preflight =
-        withContext(Dispatchers.IO) { prepare(modelFile, inputsNpz, referenceNpz).preflight }
+    suspend fun preflight(modelFile: File, inputsNpz: File?, referenceNpz: File?, baselineModel: File? = null): Preflight =
+        withContext(Dispatchers.IO) { prepare(modelFile, inputsNpz, referenceNpz, baselineModel).preflight }
 
     suspend fun run(
         modelFile: File,
         inputsNpz: File?,
         referenceNpz: File?,
         device: String,
+        baselineModel: File? = null,
         onEvent: suspend (ProbeEvent) -> Unit = {},
     ): TruthProbeReport = withContext(Dispatchers.Default) {
-        val prepared = prepare(modelFile, inputsNpz, referenceNpz)
+        val prepared = prepare(modelFile, inputsNpz, referenceNpz, baselineModel)
         val pf = prepared.preflight
         if (!pf.canRun) throw ProbeAbortedException(pf.problems)
 
@@ -172,24 +183,34 @@ class TruthProbeRunner(
         val outputs = linkedMapOf<String, Map<String, Pair<IntArray, FloatArray>>>()
 
         for ((index, stage) in stages.withIndex()) {
-            val name = stage.label(config.threads, pf.isLiteRtLm)
+            val name = stageName(stage, pf.isLiteRtLm, pf.baselineFile != null)
+            // With a baseline model, the CPU stage runs that file instead of the model under test.
+            val stageFile = if (stage == Stage.CPU && pf.baselineFile != null) pf.baselineFile else modelFile
             onEvent(ProbeEvent.StageStarted(index, name))
             val pssBefore = currentPssKb()
             val result = try {
-                val measured = if (pf.isLiteRtLm) measureLiteRtLm(modelFile, stage) else measureTflite(prepared, stage)
+                val measured = if (pf.isLiteRtLm) measureLiteRtLm(stageFile, stage) else {
+                    val spec = if (stageFile == modelFile) pf.spec!! else prepared.baselineSpec!!
+                    measureTflite(stageFile, spec, prepared.samples, stage)
+                }
                 val pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0
                 val verdict = evaluate(name, stage, measured, pssDeltaMb, baseline, prepared.reference)
                 if (stage == Stage.CPU && isHealthy(measured.outputs)) baseline = Baseline(measured.outputs, measured.p50Ms)
                 outputs[name] = packOutputs(pf, measured.outputs)
                 verdict
-            } catch (t: Throwable) {
+            } catch (failure: Throwable) {
+                // RunFailure marks an exception after the backend was created; anything else failed in setup.
+                val t = if (failure is RunFailure) failure.cause ?: failure else failure
+                Log.w("TruthProbe", "$name failed", t)
                 ProbeBackendResult(
                     backendName = name,
-                    status = ProbeStatus.INIT_FAILED,
+                    status = if (failure is RunFailure) ProbeStatus.RUN_FAILED else ProbeStatus.INIT_FAILED,
                     initMs = null, p50LatencyMs = null, l2Norm = null, cosineVsCpu = null,
                     cosineVsReference = null, speedVsCpu = null,
                     pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0,
-                    note = listOfNotNull(t::class.java.simpleName, t.message?.take(120)).joinToString(": "),
+                    // Keep the whole message: the useful part of a native error is often at the end.
+                    note = listOfNotNull(t::class.java.simpleName, t.message?.replace(Regex("\\s+"), " ")?.take(600))
+                        .joinToString(": "),
                 )
             }
             results += result
@@ -198,38 +219,53 @@ class TruthProbeRunner(
         TruthProbeReport(device, pf, config, results, outputs)
     }
 
+    private fun stageName(stage: Stage, liteRtLm: Boolean, hasBaseline: Boolean): String =
+        stage.label(config.threads, liteRtLm) + if (hasBaseline && stage == Stage.CPU) " · baseline file" else ""
+
     private fun stagesFor(liteRtLm: Boolean): List<Stage> =
         Stage.entries.filter { (it == Stage.CPU || it in config.stages) && !(liteRtLm && it.tfliteOnly) }
 
     // ── Preflight: model signature, output types, .npz inputs and reference ──
 
-    private fun prepare(modelFile: File, inputsNpz: File?, referenceNpz: File?): Prepared {
+    private fun prepare(modelFile: File, inputsNpz: File?, referenceNpz: File?, baselineModel: File?): Prepared {
         val problems = mutableListOf<String>()
         val warnings = mutableListOf<String>()
         val isLiteRtLm = modelFile.name.endsWith(".litertlm", ignoreCase = true)
-        val stageNames = stagesFor(isLiteRtLm).map { it.label(config.threads, isLiteRtLm) }
+        val stageNames = stagesFor(isLiteRtLm).map { stageName(it, isLiteRtLm, baselineModel != null) }
+        var baselineSpec: ModelSpec? = null
 
         fun result(spec: ModelSpec?, samples: List<Map<String, InputValue>>, source: String, refSource: String?,
                    reference: List<List<FloatArray?>>?) = Prepared(
             Preflight(modelFile, isLiteRtLm, modelFile.length(), sha256(modelFile), spec, samples.size.coerceAtLeast(1),
-                source, refSource, stageNames, problems.toList(), warnings.toList()),
-            samples, reference,
+                source, refSource, baselineModel, baselineModel?.takeIf { it.isFile }?.let(::sha256),
+                stageNames, problems.toList(), warnings.toList()),
+            baselineSpec, samples, reference,
         )
 
         if (!modelFile.isFile) {
             problems += "Model file not found: ${modelFile.path}"
             return Prepared(
-                Preflight(modelFile, isLiteRtLm, 0, "", null, 0, "-", null, stageNames, problems, warnings),
-                emptyList(), null,
+                Preflight(modelFile, isLiteRtLm, 0, "", null, 0, "-", null, baselineModel, null, stageNames, problems, warnings),
+                null, emptyList(), null,
             )
+        }
+
+        if (baselineModel != null) {
+            when {
+                !baselineModel.isFile -> problems += "Baseline model not found: ${baselineModel.path}"
+                baselineModel.name.endsWith(".litertlm", ignoreCase = true) != isLiteRtLm ->
+                    problems += "The baseline model must have the same format as the model (.tflite or .litertlm)."
+                else -> warnings += "The CPU stage runs the baseline model ${baselineModel.name}; " +
+                    "GPU and NPU run ${modelFile.name}. Use this when the model itself cannot run on CPU."
+            }
         }
 
         if (isLiteRtLm) {
             if (inputsNpz != null || referenceNpz != null) {
-                warnings += ".npz inputs and references apply to .tflite models only; this .litertlm run uses a built-in text."
+                warnings += ".npz inputs and references apply to .tflite models only; this .litertlm run embeds the probe text."
             }
             warnings += "LiteRT-LM embeds the text itself: the GPU FP32 stage is not available for .litertlm."
-            return result(null, listOf(emptyMap()), "built-in text", null, null)
+            return result(null, listOf(emptyMap()), "text \"${config.text.take(60)}\"", null, null)
         }
 
         val spec = try {
@@ -237,6 +273,23 @@ class TruthProbeRunner(
         } catch (t: Throwable) {
             problems += "Cannot read the model: ${t::class.java.simpleName}: ${t.message}"
             return result(null, emptyList(), "-", null, null)
+        }
+
+        // The baseline .tflite must take the same inputs and give the same float outputs.
+        if (baselineModel != null && baselineModel.isFile && problems.isEmpty()) {
+            val b = try {
+                inspect(baselineModel, mutableListOf())
+            } catch (t: Throwable) {
+                problems += "Cannot read the baseline model: ${t::class.java.simpleName}: ${t.message}"
+                null
+            }
+            if (b != null) {
+                fun ins(m: ModelSpec) = m.inputs.map { "${it.name} ${it.dataType} ${it.shapeText}" }
+                fun outs(m: ModelSpec) = m.comparedOutputs.map { "${it.name} ${it.shapeText}" }
+                if (ins(b) != ins(spec)) problems += "Baseline model inputs ${ins(b)} differ from the model's ${ins(spec)}."
+                if (outs(b) != outs(spec)) problems += "Baseline model float outputs ${outs(b)} differ from the model's ${outs(spec)}."
+                baselineSpec = b
+            }
         }
 
         // Output type check: precision checks need float values.
@@ -405,6 +458,14 @@ class TruthProbeRunner(
 
     // ── Measurement ──
 
+    private class RunFailure(cause: Throwable) : Exception(cause)
+
+    private inline fun <T> runPhase(block: () -> T): T = try {
+        block()
+    } catch (t: Throwable) {
+        throw RunFailure(t)
+    }
+
     private class Measured(val initMs: Double, val p50Ms: Double, val outputs: List<List<FloatArray>>)
 
     private fun options(stage: Stage): CompiledModel.Options = when (stage) {
@@ -419,12 +480,10 @@ class TruthProbeRunner(
         Stage.NPU -> CompiledModel.Options(Accelerator.NPU)
     }
 
-    private fun measureTflite(prepared: Prepared, stage: Stage): Measured {
-        val spec = prepared.preflight.spec!!
+    private fun measureTflite(file: File, spec: ModelSpec, samples: List<Map<String, InputValue>>, stage: Stage): Measured {
         val key = spec.signatureKey
-        val samples = prepared.samples
         val t0 = System.nanoTime()
-        val model = CompiledModel.create(prepared.preflight.modelFile.absolutePath, options(stage))
+        val model = CompiledModel.create(file.absolutePath, options(stage))
         val buffers = mutableListOf<TensorBuffer>()
         try {
             val inBufs: List<TensorBuffer>
@@ -445,7 +504,22 @@ class TruthProbeRunner(
             buffers += inBufs
             buffers += outBufs
             val initMs = (System.nanoTime() - t0) / 1e6
+            return runPhase { measureCompiled(initMs, spec, samples, inBufs, outBufs, runOnce) }
+        } finally {
+            buffers.forEach { runCatching { it.close() } }
+            runCatching { model.close() }
+        }
+    }
 
+    private fun measureCompiled(
+        initMs: Double,
+        spec: ModelSpec,
+        samples: List<Map<String, InputValue>>,
+        inBufs: List<TensorBuffer>,
+        outBufs: List<TensorBuffer>,
+        runOnce: () -> Unit,
+    ): Measured {
+        run {
             val comparedIdx = spec.outputs.indices.filter { spec.outputs[it].isFloat }
             fun write(sample: Map<String, InputValue>) = spec.inputs.forEachIndexed { i, info ->
                 when (val v = sample.getValue(info.name)) {
@@ -472,9 +546,6 @@ class TruthProbeRunner(
                 (System.nanoTime() - r0) / 1e6
             }
             return Measured(initMs, median(latencies), outputs)
-        } finally {
-            buffers.forEach { runCatching { it.close() } }
-            runCatching { model.close() }
         }
     }
 
@@ -492,20 +563,23 @@ class TruthProbeRunner(
                 backend = backend,
                 visionBackend = backend,
                 cacheDir = cacheDir.absolutePath,
-                maxInputLength = 256,
+                // No maxInputLength: the engine picks from the model's own signatures. A fixed 256
+                // fails on models whose longest text signature is shorter (e.g. 128).
             ),
         ).apply { initialize() }
         try {
             val initMs = (System.nanoTime() - t0) / 1e6
-            val input = listOf(InputData.Text(PROBE_TEXT))
-            repeat(config.warmupRuns) { engine.computeEmbedding(input) }
-            lateinit var vector: FloatArray
-            val latencies = DoubleArray(config.measureRuns) {
-                val r0 = System.nanoTime()
-                vector = engine.computeEmbedding(input).embedding
-                (System.nanoTime() - r0) / 1e6
+            return runPhase {
+                val input = listOf(InputData.Text(config.text))
+                repeat(config.warmupRuns) { engine.computeEmbedding(input) }
+                lateinit var vector: FloatArray
+                val latencies = DoubleArray(config.measureRuns) {
+                    val r0 = System.nanoTime()
+                    vector = engine.computeEmbedding(input).embedding
+                    (System.nanoTime() - r0) / 1e6
+                }
+                Measured(initMs, median(latencies), listOf(listOf(vector)))
             }
-            return Measured(initMs, median(latencies), listOf(listOf(vector)))
         } finally {
             runCatching { engine.close() }
         }

@@ -16,7 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class FileSlot { MODEL, INPUTS, REFERENCE }
+enum class FileSlot { MODEL, BASELINE, INPUTS, REFERENCE }
 
 /** One row of the run timeline: waiting, running, or finished with a result. */
 data class StageRow(val name: String, val running: Boolean = false, val result: ProbeBackendResult? = null)
@@ -39,6 +39,11 @@ class ProbeController(private val context: Context, private val scope: Coroutine
         private set
     var referencePath by mutableStateOf("")
         private set
+    var baselinePath by mutableStateOf("")
+        private set
+
+    var probeText by mutableStateOf(DEFAULT_PROBE_TEXT)
+    val isLiteRtLm: Boolean get() = modelPath.trim().endsWith(".litertlm", ignoreCase = true)
 
     var threads by mutableStateOf(4)
     var measureRuns by mutableStateOf(5)
@@ -67,6 +72,7 @@ class ProbeController(private val context: Context, private val scope: Coroutine
             FileSlot.MODEL -> modelPath = value
             FileSlot.INPUTS -> inputsPath = value
             FileSlot.REFERENCE -> referencePath = value
+            FileSlot.BASELINE -> baselinePath = value
         }
         preflight = null
         error = null
@@ -81,7 +87,10 @@ class ProbeController(private val context: Context, private val scope: Coroutine
     private fun runner() = TruthProbeRunner(
         cacheDir = context.cacheDir,
         nativeLibraryDir = context.applicationInfo.nativeLibraryDir,
-        config = ProbeConfig(threads = threads, measureRuns = measureRuns, stages = stages),
+        config = ProbeConfig(
+            threads = threads, measureRuns = measureRuns, stages = stages,
+            text = probeText.ifBlank { DEFAULT_PROBE_TEXT },
+        ),
     )
 
     private fun fileOrNull(path: String): File? = path.trim().takeIf { it.isNotEmpty() }?.let(::File)
@@ -125,7 +134,9 @@ class ProbeController(private val context: Context, private val scope: Coroutine
             busyMessage = "Checking model…"
             error = null
             try {
-                preflight = runner().preflight(File(modelPath.trim()), fileOrNull(inputsPath), fileOrNull(referencePath))
+                preflight = runner().preflight(
+                    File(modelPath.trim()), fileOrNull(inputsPath), fileOrNull(referencePath), fileOrNull(baselinePath),
+                )
             } catch (t: Throwable) {
                 error = "Check failed: ${t::class.java.simpleName}: ${t.message}"
             } finally {
@@ -145,7 +156,9 @@ class ProbeController(private val context: Context, private val scope: Coroutine
             try {
                 val runner = runner()
                 busyMessage = "Checking model…"
-                val pf = runner.preflight(File(modelPath.trim()), fileOrNull(inputsPath), fileOrNull(referencePath))
+                val pf = runner.preflight(
+                    File(modelPath.trim()), fileOrNull(inputsPath), fileOrNull(referencePath), fileOrNull(baselinePath),
+                )
                 preflight = pf
                 busyMessage = null
                 if (!pf.canRun) {
@@ -156,6 +169,7 @@ class ProbeController(private val context: Context, private val scope: Coroutine
                 rows.addAll(pf.stageNames.map { StageRow(it) })
                 val r = runner.run(
                     File(modelPath.trim()), fileOrNull(inputsPath), fileOrNull(referencePath), device,
+                    fileOrNull(baselinePath),
                 ) { event ->
                     withContext(Dispatchers.Main) {
                         when (event) {

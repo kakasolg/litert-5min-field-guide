@@ -204,6 +204,23 @@ private fun FilesCard(c: ProbeController, browse: (FileSlot) -> Unit) {
             onChange = { c.setPath(FileSlot.MODEL, it) }, onBrowse = { browse(FileSlot.MODEL) }, onClear = null,
         )
         FileField(
+            label = "CPU baseline model (optional)", value = c.baselinePath, enabled = !c.busy,
+            hint = "Same model for CPU, when the model itself is NPU-only",
+            onChange = { c.setPath(FileSlot.BASELINE, it) }, onBrowse = { browse(FileSlot.BASELINE) },
+            onClear = { c.setPath(FileSlot.BASELINE, "") },
+        )
+        if (c.isLiteRtLm) {
+            OutlinedTextField(
+                value = c.probeText,
+                onValueChange = { c.probeText = it },
+                label = { Text("Probe text (.litertlm)") },
+                supportingText = { Text("LiteRT-LM tokenizes and embeds this text on every backend") },
+                singleLine = true,
+                enabled = !c.busy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        FileField(
             label = "Inputs .npz (optional)", value = c.inputsPath, enabled = !c.busy,
             hint = "Real inputs; keys = signature input names. Empty = synthetic",
             onChange = { c.setPath(FileSlot.INPUTS, it) }, onBrowse = { browse(FileSlot.INPUTS) },
@@ -270,6 +287,9 @@ private fun PreflightCard(pf: Preflight) {
                     Triple(it.name, "${it.dataType} ${it.shapeText}", if (it.isFloat) Severity.OK to "compared" else Severity.WARN to "skipped")
                 },
             )
+        }
+        pf.baselineFile?.let {
+            KeyValue("CPU baseline", "${it.name}" + (pf.baselineSha256?.let { h -> " · ${h.take(12)}" } ?: ""))
         }
         KeyValue("Input data", pf.inputSource)
         KeyValue("Reference", pf.referenceSource ?: "none (CPU is the only yardstick)")
@@ -439,7 +459,7 @@ private fun StageCard(row: StageRow, maxP50: Double, hasReference: Boolean) {
                 if (r != null) {
                     Text(r.status.meaning, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (r.status != ProbeStatus.INIT_FAILED) {
+                    if (r.status.severity != Severity.FAIL) {
                         LatencyBar(r, maxP50)
                         MetricGrid(r, hasReference)
                     }
