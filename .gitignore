@@ -1,0 +1,13 @@
+# Gradle / Android build artifacts
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Model binaries (never commit model weights)
+*.tflite
+*.litertlm
+*.npz
