@@ -14,3 +14,6 @@ local.properties
 
 # JVM heap dumps from out-of-memory builds
 *.hprof
+
+# Small sample inputs/references for truth-probe are tracked on purpose
+!truth-probe/samples/**/*.npz
