@@ -60,4 +60,9 @@ dependencies {
 
     // LiteRT-LM EmbeddingEngine (for .litertlm bundles)
     implementation("com.google.ai.edge.litertlm:litertlm-android:$litertLmVersion")
+
+    // JVM unit tests: .npz reader, verdict rules, report format
+    testImplementation("junit:junit:4.13.2")
+    // Real org.json (android.jar only has stubs) to check the JSON report parses.
+    testImplementation("org.json:json:20240303")
 }

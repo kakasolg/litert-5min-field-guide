@@ -16,8 +16,6 @@ import org.tensorflow.lite.Interpreter
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.sqrt
 import kotlin.random.Random
 
 enum class Severity { OK, WARN, BAD, FAIL }
@@ -31,7 +29,8 @@ enum class ProbeStatus(val severity: Severity, val meaning: String) {
     NAN_INF(Severity.BAD, "Output contains NaN or Inf, and no error was raised."),
     SILENT_ZERO(Severity.BAD, "Output is all zeros (L2 < 1e-4), and no error was raised."),
     COSINE_DRIFT(Severity.BAD, "Output differs from CPU (cosine < 0.99, or a different size)."),
-    REFERENCE_MISMATCH(Severity.BAD, "Output differs from the reference .npz (cosine < 0.99)."),
+    REFERENCE_MISMATCH(Severity.BAD, "Output differs from the reference .npz (cosine < 0.99, or another top-1 class)."),
+    TOP1_FLIP(Severity.BAD, "The top-1 class differs from CPU on at least one sample, and no error was raised."),
     INIT_FAILED(Severity.FAIL, "The backend could not be created: it threw an exception during setup."),
     RUN_FAILED(Severity.FAIL, "The backend was created, but running the model threw an exception."),
 }
@@ -54,18 +53,37 @@ data class ProbeConfig(
     val stages: Set<Stage> = Stage.entries.toSet(),
     /** Text embedded by the .litertlm (LiteRT-LM EmbeddingEngine) path. */
     val text: String = DEFAULT_PROBE_TEXT,
+    /** How a .tflite output is compared: as a vector (cosine) or as class scores (top-1, top-5, KL). */
+    val kind: ProbeKind = ProbeKind.EMBEDDING,
 )
+
+enum class ProbeKind(val label: String) {
+    EMBEDDING("Embedding / vector"),
+    CLASSIFIER("Classifier"),
+}
 
 const val DEFAULT_PROBE_TEXT = "LiteRT truth probe deterministic verification text."
 
-data class TensorInfo(val name: String, val tensorName: String, val dataType: DataType, val shape: IntArray) {
+data class TensorInfo(
+    val name: String,
+    val tensorName: String,
+    val dataType: DataType,
+    val shape: IntArray,
+    /** Quantization of an INT8/UINT8 tensor; scale 0 means not quantized. */
+    val scale: Float = 0f,
+    val zeroPoint: Int = 0,
+) {
     val numElements: Int get() = shape.fold(1) { acc, d -> acc * d }
     val shapeText: String get() = shape.joinToString(prefix = "[", postfix = "]")
     val isFloat: Boolean get() = dataType == DataType.FLOAT32
+    val isQuantized: Boolean get() = (dataType == DataType.INT8 || dataType == DataType.UINT8) && scale > 0f
+    /** Float outputs, and quantized INT8/UINT8 outputs after dequantizing, can be compared. */
+    val isCompared: Boolean get() = isFloat || isQuantized
+    val typeText: String get() = if (isQuantized) "$dataType (scale $scale, zp $zeroPoint)" else "$dataType"
 }
 
 data class ModelSpec(val signatureKey: String?, val inputs: List<TensorInfo>, val outputs: List<TensorInfo>) {
-    val comparedOutputs: List<TensorInfo> get() = outputs.filter { it.isFloat }
+    val comparedOutputs: List<TensorInfo> get() = outputs.filter { it.isCompared }
 }
 
 /** Everything known before any backend runs. [problems] block the run, [warnings] may affect the result, [notes] only explain. */
@@ -85,6 +103,7 @@ data class Preflight(
     val problems: List<String>,
     val warnings: List<String>,
     val notes: List<String> = emptyList(),
+    val kind: ProbeKind = ProbeKind.EMBEDDING,
 ) {
     val canRun: Boolean get() = problems.isEmpty()
 }
@@ -100,6 +119,16 @@ data class ProbeBackendResult(
     val speedVsCpu: Double?,
     val pssDeltaMb: Double?,
     val note: String = "",
+    /** Classifier mode only: share of samples whose CPU top-1 class is also this backend's top-1. */
+    val top1VsCpu: Double? = null,
+    /** Classifier mode only: mean overlap of the top-5 classes with CPU (1.0 = same five). */
+    val top5Overlap: Double? = null,
+    /** Classifier mode only: largest KL(CPU || backend) over samples, on softmax probabilities. */
+    val maxKl: Double? = null,
+    /** Classifier mode only: share of samples whose top-1 matches the reference scores. */
+    val top1VsReference: Double? = null,
+    /** Classifier mode only: share of samples whose top-1 equals the reference label. */
+    val accuracy: Double? = null,
 )
 
 sealed interface ProbeEvent {
@@ -133,9 +162,6 @@ class TruthProbeRunner(
     private val config: ProbeConfig = ProbeConfig(),
 ) {
     companion object {
-        const val MIN_NORM = 1e-4
-        const val MIN_COSINE = 0.99
-        private const val CPU_MATCH_MAX_ABS_DIFF = 1e-6
         private const val DETERMINISTIC_SEED = 42
 
         /** path|size|mtime -> sha256, so checking a model twice does not hash 100+ MB twice. */
@@ -158,6 +184,8 @@ class TruthProbeRunner(
         val samples: List<Map<String, InputValue>>,
         /** [sample][compared output] -> expected values, or null when that output has no reference */
         val reference: List<List<FloatArray?>>?,
+        /** Classifier mode: one reference class index per sample, from an integer reference array. */
+        val labels: IntArray? = null,
     )
 
     /** [sample][compared output] */
@@ -195,8 +223,21 @@ class TruthProbeRunner(
                     measureTflite(stageFile, spec, prepared.samples, stage)
                 }
                 val pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0
-                val verdict = evaluate(name, stage, measured, pssDeltaMb, baseline, prepared.reference)
-                if (stage == Stage.CPU && isHealthy(measured.outputs)) baseline = Baseline(measured.outputs, measured.p50Ms)
+                val verdict = if (pf.kind == ProbeKind.CLASSIFIER) {
+                    // The classifier's scores are the first compared output of each sample.
+                    Verdict.judgeClassifier(
+                        name, stage, measured.initMs, measured.p50Ms, measured.outputs.map { it[0] }, pssDeltaMb,
+                        baseline?.outputs?.map { it[0] }, baseline?.p50Ms,
+                        prepared.reference?.map { it[0] }?.takeIf { r -> r.all { it != null } }?.map { it!! },
+                        prepared.labels,
+                    )
+                } else {
+                    Verdict.judge(
+                        name, stage, measured.initMs, measured.p50Ms, measured.outputs, pssDeltaMb,
+                        baseline?.outputs, baseline?.p50Ms, prepared.reference,
+                    )
+                }
+                if (stage == Stage.CPU && Verdict.isHealthy(measured.outputs)) baseline = Baseline(measured.outputs, measured.p50Ms)
                 outputs[name] = packOutputs(pf, measured.outputs)
                 verdict
             } catch (failure: Throwable) {
@@ -235,13 +276,16 @@ class TruthProbeRunner(
         val isLiteRtLm = modelFile.name.endsWith(".litertlm", ignoreCase = true)
         val stageNames = stagesFor(isLiteRtLm).map { stageName(it, isLiteRtLm, baselineModel != null) }
         var baselineSpec: ModelSpec? = null
+        var labels: IntArray? = null
+        // Class scores only make sense for a .tflite output; .litertlm embeds text.
+        val kind = if (isLiteRtLm) ProbeKind.EMBEDDING else config.kind
 
         fun result(spec: ModelSpec?, samples: List<Map<String, InputValue>>, source: String, refSource: String?,
                    reference: List<List<FloatArray?>>?) = Prepared(
             Preflight(modelFile, isLiteRtLm, modelFile.length(), sha256(modelFile), spec, samples.size.coerceAtLeast(1),
                 source, refSource, baselineModel, baselineModel?.takeIf { it.isFile }?.let(::sha256),
-                stageNames, problems.toList(), warnings.toList(), notes.toList()),
-            baselineSpec, samples, reference,
+                stageNames, problems.toList(), warnings.toList(), notes.toList(), kind),
+            baselineSpec, samples, reference, labels,
         )
 
         if (!modelFile.isFile) {
@@ -263,6 +307,9 @@ class TruthProbeRunner(
         }
 
         if (isLiteRtLm) {
+            if (config.kind == ProbeKind.CLASSIFIER) {
+                warnings += "Classifier mode applies to .tflite models only; this .litertlm run compares embeddings."
+            }
             if (inputsNpz != null || referenceNpz != null) {
                 warnings += ".npz inputs and references apply to .tflite models only; this .litertlm run embeds the probe text."
             }
@@ -294,13 +341,28 @@ class TruthProbeRunner(
             }
         }
 
-        // Output type check: precision checks need float values.
+        // Output type check: precision checks need float values, or quantized values that can be dequantized.
         if (spec.comparedOutputs.isEmpty()) {
-            problems += "No FLOAT32 output (" + spec.outputs.joinToString { "${it.name} ${it.dataType} ${it.shapeText}" } +
-                "). Zero/NaN/cosine checks need float output: export the model with dequantized float outputs."
+            problems += "No FLOAT32 or quantized INT8/UINT8 output (" +
+                spec.outputs.joinToString { "${it.name} ${it.dataType} ${it.shapeText}" } +
+                "). Zero/NaN/cosine checks need float values: export the model with float or quantized outputs."
         }
-        spec.outputs.filter { !it.isFloat }.forEach {
-            warnings += "Output '${it.name}' is ${it.dataType} ${it.shapeText}: not compared."
+        spec.outputs.filter { !it.isCompared }.forEach {
+            warnings += "Output '${it.name}' is ${it.dataType} ${it.shapeText} without quantization: not compared."
+        }
+        spec.outputs.filter { it.isQuantized }.forEach {
+            notes += "Output '${it.name}' is ${it.typeText}: dequantized to float before comparing."
+        }
+        val first = spec.comparedOutputs.firstOrNull()
+        if (kind == ProbeKind.CLASSIFIER && first != null) {
+            if (first.numElements < 2) problems += "Classifier mode needs a score per class, but '${first.name}' has ${first.numElements} value."
+            notes += "Classifier mode compares '${first.name}' ${first.shapeText} as class scores: top-1, top-5 and KL " +
+                "on softmax probabilities (used as-is when they already sum to 1)."
+            if (spec.comparedOutputs.size > 1) notes += "Only the first compared output is treated as class scores."
+        }
+        if (kind == ProbeKind.EMBEDDING && first != null && first.shape.lastOrNull() in setOf(1000, 1001)) {
+            notes += "'${first.name}' ${first.shapeText} looks like ImageNet class scores: Classifier mode " +
+                "(--es kind classifier) checks top-1 flips that cosine can miss."
         }
         val supportedInputs = setOf(DataType.FLOAT32, DataType.INT32, DataType.INT64, DataType.INT8, DataType.UINT8, DataType.BOOL)
         spec.inputs.filter { it.dataType !in supportedInputs }.forEach {
@@ -365,9 +427,14 @@ class TruthProbeRunner(
             if (arrays != null) {
                 val n = samples.size
                 val compared = spec.comparedOutputs
-                val perOutput = compared.map { info ->
+                val perOutput = compared.mapIndexed { o, info ->
                     val arr = matchArray(arrays, info, compared.size)
                     when {
+                        // Classifier mode: an integer array with one value per sample is a list of class labels.
+                        kind == ProbeKind.CLASSIFIER && o == 0 && arr != null && !arr.isFloat && arr.size == n -> {
+                            labels = arr.toIntArray(0, n)
+                            null
+                        }
                         arr == null -> {
                             warnings += "${referenceNpz.name} has no array for output '${info.name}': not checked against the reference."
                             null
@@ -380,13 +447,15 @@ class TruthProbeRunner(
                         else -> arr
                     }
                 }
-                if (perOutput.all { it == null } && problems.isEmpty()) {
+                if (perOutput.all { it == null } && labels == null && problems.isEmpty()) {
                     problems += "${referenceNpz.name} matches none of the outputs (keys: ${arrays.keys.joinToString()})."
                 }
-                reference = List(n) { s ->
-                    compared.mapIndexed { o, info -> perOutput[o]?.toFloatArray(s * info.numElements, info.numElements) }
+                if (perOutput.any { it != null }) {
+                    reference = List(n) { s ->
+                        compared.mapIndexed { o, info -> perOutput[o]?.toFloatArray(s * info.numElements, info.numElements) }
+                    }
                 }
-                referenceSource = referenceNpz.name
+                referenceSource = if (labels != null) "${referenceNpz.name} (class labels)" else referenceNpz.name
             }
         }
         return result(spec, samples, inputSource, referenceSource, reference)
@@ -408,6 +477,11 @@ class TruthProbeRunner(
         }
     }
 
+    private fun tensorInfo(name: String, t: org.tensorflow.lite.Tensor): TensorInfo {
+        val q = runCatching { t.quantizationParams() }.getOrNull()
+        return TensorInfo(name, t.name(), t.dataType(), t.shape(), q?.scale ?: 0f, q?.zeroPoint ?: 0)
+    }
+
     private fun inspect(modelFile: File, warnings: MutableList<String>): ModelSpec {
         val itp = Interpreter(modelFile)
         try {
@@ -417,20 +491,20 @@ class TruthProbeRunner(
                 if (keys.size > 1) warnings += "The model has ${keys.size} signatures (${keys.joinToString()}); using '$key'."
                 val inputs = itp.getSignatureInputs(key).map { n ->
                     val t = itp.getInputTensorFromSignature(n, key)
-                    TensorInfo(n, t.name(), t.dataType(), t.shape())
+                    tensorInfo(n, t)
                 }
                 val outputs = itp.getSignatureOutputs(key).map { n ->
                     val t = itp.getOutputTensorFromSignature(n, key)
-                    TensorInfo(n, t.name(), t.dataType(), t.shape())
+                    tensorInfo(n, t)
                 }
                 return ModelSpec(key, inputs, outputs)
             }
             warnings += "The model has no signature: inputs and outputs are matched by index."
             val inputs = List(itp.inputTensorCount) { i ->
-                itp.getInputTensor(i).let { TensorInfo(it.name(), it.name(), it.dataType(), it.shape()) }
+                itp.getInputTensor(i).let { tensorInfo(it.name(), it) }
             }
             val outputs = List(itp.outputTensorCount) { i ->
-                itp.getOutputTensor(i).let { TensorInfo(it.name(), it.name(), it.dataType(), it.shape()) }
+                itp.getOutputTensor(i).let { tensorInfo(it.name(), it) }
             }
             return ModelSpec(null, inputs, outputs)
         } finally {
@@ -522,7 +596,7 @@ class TruthProbeRunner(
         runOnce: () -> Unit,
     ): Measured {
         run {
-            val comparedIdx = spec.outputs.indices.filter { spec.outputs[it].isFloat }
+            val comparedIdx = spec.outputs.indices.filter { spec.outputs[it].isCompared }
             fun write(sample: Map<String, InputValue>) = spec.inputs.forEachIndexed { i, info ->
                 when (val v = sample.getValue(info.name)) {
                     is InputValue.Int32 -> inBufs[i].writeInt(v.data)
@@ -533,7 +607,11 @@ class TruthProbeRunner(
                 }
             }
             // readFloat() maps the output buffer, which also waits for an asynchronous (OpenCL) run to finish.
-            fun read(): List<FloatArray> = comparedIdx.map { outBufs[it].readFloat() }
+            fun read(): List<FloatArray> = comparedIdx.map { i ->
+                val info = spec.outputs[i]
+                if (info.isFloat) outBufs[i].readFloat()
+                else Verdict.dequantize(outBufs[i].readInt8(), info.scale, info.zeroPoint, unsigned = info.dataType == DataType.UINT8)
+            }
 
             repeat(config.warmupRuns) {
                 write(samples[0]); runOnce(); read()
@@ -547,7 +625,7 @@ class TruthProbeRunner(
                 read()
                 (System.nanoTime() - r0) / 1e6
             }
-            return Measured(initMs, median(latencies), outputs)
+            return Measured(initMs, Verdict.median(latencies), outputs)
         }
     }
 
@@ -580,93 +658,11 @@ class TruthProbeRunner(
                     vector = engine.computeEmbedding(input).embedding
                     (System.nanoTime() - r0) / 1e6
                 }
-                Measured(initMs, median(latencies), listOf(listOf(vector)))
+                Measured(initMs, Verdict.median(latencies), listOf(listOf(vector)))
             }
         } finally {
             runCatching { engine.close() }
         }
-    }
-
-    // ── Verdict ──
-
-    private fun isHealthy(outputs: List<List<FloatArray>>): Boolean =
-        outputs.all { s -> s.all { v -> v.none { it.isNaN() || it.isInfinite() } && l2Norm(v) >= MIN_NORM } }
-
-    private fun evaluate(
-        name: String,
-        stage: Stage,
-        m: Measured,
-        pssDeltaMb: Double,
-        baseline: Baseline?,
-        reference: List<List<FloatArray?>>?,
-    ): ProbeBackendResult {
-        val isBase = stage == Stage.CPU
-        val tensors = m.outputs.flatMapIndexed { s, outs -> outs.mapIndexed { o, v -> Triple(s, o, v) } }
-        val hasNanOrInf = tensors.any { (_, _, v) -> v.any { it.isNaN() || it.isInfinite() } }
-        val minNorm = if (hasNanOrInf) Double.NaN else tensors.minOf { l2Norm(it.third) }
-        // Zero counts as a failure only where the CPU output for the same tensor is not zero as well.
-        val silentZero = !hasNanOrInf && tensors.any { (s, o, v) ->
-            l2Norm(v) < MIN_NORM && (baseline == null || l2Norm(baseline.outputs[s][o]) >= MIN_NORM)
-        }
-        val sizeMismatch = baseline != null && tensors.any { (s, o, v) -> baseline.outputs[s][o].size != v.size }
-
-        val cosineVsCpu = when {
-            hasNanOrInf -> null
-            isBase -> 1.0
-            baseline != null && !sizeMismatch -> tensors.minOf { (s, o, v) -> cosineSimilarity(baseline.outputs[s][o], v) }
-            else -> null
-        }
-        var worstRefSample = -1
-        val cosineVsRef = if (reference == null || hasNanOrInf) null else {
-            var worst = Double.POSITIVE_INFINITY
-            for ((s, o, v) in tensors) {
-                val ref = reference[s][o] ?: continue
-                val c = if (ref.size == v.size) cosineSimilarity(ref, v) else 0.0
-                if (c < worst) { worst = c; worstRefSample = s }
-            }
-            if (worst.isInfinite()) null else worst
-        }
-        // Neither CompiledModel nor LiteRT-LM reports the device that actually ran the graph.
-        val matchesCpu = stage == Stage.NPU && baseline != null && !sizeMismatch && !hasNanOrInf &&
-            tensors.all { (s, o, v) -> maxAbsDiff(baseline.outputs[s][o], v) <= CPU_MATCH_MAX_ABS_DIFF }
-        val refBad = cosineVsRef != null && cosineVsRef < MIN_COSINE
-
-        val status = when {
-            hasNanOrInf -> ProbeStatus.NAN_INF
-            silentZero -> ProbeStatus.SILENT_ZERO
-            isBase && refBad -> ProbeStatus.REFERENCE_MISMATCH
-            isBase -> ProbeStatus.BASE
-            baseline == null -> ProbeStatus.NO_BASELINE
-            sizeMismatch -> ProbeStatus.COSINE_DRIFT
-            cosineVsCpu != null && cosineVsCpu < MIN_COSINE -> ProbeStatus.COSINE_DRIFT
-            refBad -> ProbeStatus.REFERENCE_MISMATCH
-            matchesCpu -> ProbeStatus.CPU_FALLBACK_SUSPECTED
-            m.p50Ms > baseline.p50Ms -> ProbeStatus.SLOWER_THAN_CPU
-            else -> ProbeStatus.PASS
-        }
-        val speed = if (!isBase && baseline != null && m.p50Ms > 0.0) baseline.p50Ms / m.p50Ms else null
-        val samples = m.outputs.size
-        val notes = listOf(
-            if (sizeMismatch) "output size differs from CPU" else "",
-            if (isBase && refBad) "CPU itself disagrees with the reference: conversion or model error" else "",
-            if (refBad && samples > 1 && worstRefSample >= 0) "worst sample #$worstRefSample of $samples" else "",
-            if (matchesCpu) "output identical to CPU; check logcat for the real backend" else "",
-            if (stage == Stage.NPU && !matchesCpu) "actual backend not reported; check logcat" else "",
-            // Stages share one process: memory freed late by an earlier stage can make this negative.
-            if (pssDeltaMb < 0.0) "PSS Δ<0: earlier stage released memory late" else "",
-        )
-        return ProbeBackendResult(
-            backendName = name,
-            status = status,
-            initMs = m.initMs,
-            p50LatencyMs = m.p50Ms,
-            l2Norm = minNorm,
-            cosineVsCpu = cosineVsCpu,
-            cosineVsReference = cosineVsRef,
-            speedVsCpu = speed,
-            pssDeltaMb = pssDeltaMb,
-            note = notes.filter { it.isNotEmpty() }.joinToString("; "),
-        )
     }
 
     private fun packOutputs(pf: Preflight, outputs: List<List<FloatArray>>): Map<String, Pair<IntArray, FloatArray>> {
@@ -682,40 +678,6 @@ class TruthProbeRunner(
     }
 
     // ── Math & memory ──
-
-    private fun l2Norm(v: FloatArray): Double {
-        var sum = 0.0
-        for (x in v) sum += x.toDouble() * x.toDouble()
-        return sqrt(sum)
-    }
-
-    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Double {
-        var dot = 0.0
-        var na = 0.0
-        var nb = 0.0
-        for (i in a.indices) {
-            val x = a[i].toDouble()
-            val y = b[i].toDouble()
-            dot += x * y; na += x * x; nb += y * y
-        }
-        val denom = sqrt(na) * sqrt(nb)
-        return if (denom < 1e-12) 0.0 else dot / denom
-    }
-
-    private fun maxAbsDiff(a: FloatArray, b: FloatArray): Double {
-        var max = 0.0
-        for (i in a.indices) {
-            val d = abs(a[i].toDouble() - b[i].toDouble())
-            if (d > max) max = d
-        }
-        return max
-    }
-
-    private fun median(values: DoubleArray): Double {
-        val sorted = values.sortedArray()
-        val mid = sorted.size / 2
-        return if (sorted.size % 2 == 0) (sorted[mid - 1] + sorted[mid]) / 2.0 else sorted[mid]
-    }
 
     private fun currentPssKb(): Int = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }.totalPss
 

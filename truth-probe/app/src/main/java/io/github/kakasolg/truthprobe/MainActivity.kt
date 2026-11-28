@@ -18,6 +18,7 @@ import androidx.lifecycle.lifecycleScope
  *     --ei threads 4 --ei runs 5 --ez auto_run true
  * For a .litertlm model, --es text "..." sets the text LiteRT-LM embeds.
  * --es baseline_model <file> runs the CPU stage on that file instead (for NPU-only model files).
+ * --es kind classifier compares a .tflite output as class scores (top-1, top-5, KL); default embedding.
  * Results go to Logcat (tag TruthProbe: Markdown, "JSON: ...", "SAVED: <dir>") and to
  * /sdcard/Android/data/io.github.kakasolg.truthprobe/files/runs/<timestamp>/.
  */
@@ -28,6 +29,7 @@ class MainActivity : ComponentActivity() {
         private const val EXTRA_INPUTS_NPZ = "inputs_npz"
         private const val EXTRA_REFERENCE_NPZ = "reference_npz"
         private const val EXTRA_TEXT = "text"
+        private const val EXTRA_KIND = "kind"
         private const val EXTRA_BASELINE_MODEL = "baseline_model"
         private const val EXTRA_THREADS = "threads"
         private const val EXTRA_RUNS = "runs"
@@ -62,6 +64,9 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.hasExtra(EXTRA_BASELINE_MODEL) || intent.getBooleanExtra(EXTRA_AUTO_RUN, false)) {
             controller.setPath(FileSlot.BASELINE, intent.getStringExtra(EXTRA_BASELINE_MODEL).orEmpty())
+        }
+        intent.getStringExtra(EXTRA_KIND)?.let { k ->
+            ProbeKind.entries.firstOrNull { it.name.equals(k, ignoreCase = true) }?.let(controller::selectKind)
         }
         intent.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { controller.probeText = it }
         if (intent.hasExtra(EXTRA_THREADS)) controller.threads = intent.getIntExtra(EXTRA_THREADS, 4).coerceIn(1, 8)

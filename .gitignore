@@ -17,3 +17,6 @@ local.properties
 
 # Small sample inputs/references for truth-probe are tracked on purpose
 !truth-probe/samples/**/*.npz
+
+# numpy-written fixtures for the .npz reader tests
+!truth-probe/app/src/test/resources/**/*.npz

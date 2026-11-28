@@ -31,11 +31,25 @@
 | `--es inputs_npz` | 실제 입력 `.npz` (생략하면 합성 입력) |
 | `--es reference_npz` | 참조 출력 `.npz` (`inputs_npz`가 있어야 함) |
 | `--ei threads` / `--ei runs` | CPU 스레드 수(기본 4) / p50을 잴 반복 횟수(기본 5) |
+| `--es kind classifier` | `.tflite` 출력을 클래스 점수로 비교 (top-1·top-5·KL. 아래 참고). 기본은 `embedding` |
 | `--es baseline_model` | CPU 단계만 이 파일로 돌림 (NPU 전용 모델 파일을 검증할 때. 아래 참고) |
 | `--es text` | `.litertlm` 모델이 임베딩할 문장 (기본값은 영어 한 문장) |
 | `--ez auto_run true` | 바로 실행 |
 
 > 테스트 모델 다운로드/변환 및 Android Studio Gradle 빌드 세팅이 필요하다면 [AI 위임 프롬프트 모음](../ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)을 사용하세요.
+
+## 단위 테스트
+
+판정 규칙(`Verdict.kt`), `.npz` 읽기·쓰기(`Npz.kt`), 리포트 형식(`Report.kt`)은 기기 없이 JVM에서 테스트합니다.
+
+```bash
+./gradlew testDebugUnitTest
+```
+
+* `NpzTest`: numpy가 쓴 픽스처([`make_fixtures.py`](./app/src/test/resources/npz/make_fixtures.py))로 int8~64·uint·bool·float16/32/64·스칼라·압축·`.npy` 2.0 형식을 읽고, Fortran 순서·빅엔디언·문자열·배열 없는 파일은 거부하는지, 쓰기→읽기 왕복과 `samples/`의 예시 파일을 확인합니다.
+* `ClassifierVerdictTest`: 분류 모드의 판정을 고정합니다. 1위가 바뀌면 코사인이 높아도 `TOP1_FLIP`, 동점은 뒤집힘으로 보지 않고, 합이 0.98로 줄어든 fp16 확률은 다시 softmax하지 않고 정규화합니다(Fold4에서 실제로 본 경우).
+* `VerdictTest`: 상태마다 어떤 출력에서 그 판정이 나오는지 고정합니다. 예를 들어 CPU도 0이면 `SILENT_ZERO`가 아니고, NPU 출력이 CPU와 반올림 수준까지 같을 때만 `CPU_FALLBACK_SUSPECTED`, GPU는 같아도 폴백으로 보지 않습니다.
+* `ReportTest`: NaN이 JSON에서 `null`이 되는지, 따옴표·줄바꿈·제어 문자가 이스케이프되는지, 오류 메시지의 `|`나 줄바꿈이 Markdown 표를 깨지 않는지 확인합니다.
 
 ## 실제 입력과 참조 출력 (`.npz`)
 
@@ -60,11 +74,35 @@
 
 실행 전에 모델을 열어 아래를 확인하고, 문제가 있으면 실행하지 않습니다.
 
-* **출력 타입:** FLOAT32 출력만 비교합니다. 정수(양자화) 출력은 "skipped"로 표시하고, FLOAT32 출력이 하나도 없으면 실행을 막습니다. 0벡터·NaN·cosine 검사는 실수 출력이 있어야 의미가 있기 때문입니다.
+* **출력 타입:** FLOAT32 출력과, scale·zero-point가 있는 INT8/UINT8(양자화) 출력을 비교합니다. 양자화 출력은 `scale × (q − zero_point)`로 실수로 되돌린 뒤 비교하고, 양자화 정보가 없는 정수 출력은 "skipped"로 표시합니다. 비교할 출력이 하나도 없으면 실행을 막습니다.
 * **입력 타입:** `FLOAT32`, `INT32`, `INT64`, `INT8`, `UINT8`, `BOOL`만 채울 수 있습니다.
 * **`.npz` 맞춤:** 키가 없거나, 원소 수가 입력 크기의 배수가 아니거나, 샘플 수가 입력마다 다르거나, 참조 크기가 출력×샘플 수와 다르면 실행 전에 알려 줍니다.
 * **시그니처:** 첫 시그니처를 쓰고, 입력·출력 버퍼를 이름으로 묶어 텐서 순서가 달라도 섞이지 않습니다. 시그니처가 없는 모델은 순서대로 묶고 경고합니다.
 * 모델 크기와 SHA-256 앞 12자리를 리포트에 남깁니다.
+
+## 분류 모델 (Classifier 모드)
+
+분류 모델은 출력 벡터가 거의 같아도 1위 클래스가 바뀔 수 있어서, 코사인 대신 클래스 기준으로 비교합니다. 화면의 *Output type*에서 **Classifier**를 고르거나 `--es kind classifier`를 줍니다.
+
+* 첫 번째 비교 출력을 클래스 점수로 봅니다. CPU 출력이 이미 확률(음수 없음, 합 1)이면 확률로, 아니면 logits로 보고 softmax합니다. 이 판단은 CPU 출력으로 **한 번만** 하고 모든 백엔드에 똑같이 적용합니다.
+* 지표: **Top-1 vs CPU**(1위가 같은 샘플 비율, 동점은 같은 것으로), **Top-5 overlap**, **max KL**(CPU‖백엔드, 샘플 중 최대). 1위가 하나라도 바뀌면 `TOP1_FLIP`입니다.
+* 참조 `.npz`: 실수 배열이면 참조 점수로 보고 1위 일치율(**Top-1 vs Ref**)을, 샘플마다 정수 하나인 배열이면 정답 라벨로 보고 **Accuracy**를 냅니다.
+* 1000/1001개 클래스 출력인데 Embedding 모드로 돌리면 Classifier 모드를 권하는 안내가 나옵니다.
+
+**기기 확인 (2026-11-28):** LiteRT 저장소의 테스트 모델 두 개에 같은 저장소의 테스트 이미지 6장을 넣고, 데스크톱 LiteRT CPU 점수를 참조로 썼습니다. 입력은 [`samples/mobilenet-v2/make_npz.py`](./samples/mobilenet-v2/make_npz.py)로 만듭니다(이미지는 재배포하지 않으므로 `.npz`는 저장소에 없습니다).
+
+| 모델 · 기기 | GPU 기본(FP16) | GPU FP32 | NPU |
+| :--- | :--- | :--- | :--- |
+| TF `mobilenet_v2_1.0_224` (확률 출력) · Pixel 10 Pro XL | `SLOWER_THAN_CPU` 0.49~0.60x, top-1 100%, KL 0.001 | `SLOWER_THAN_CPU`, KL 0 | `CPU_FALLBACK_SUSPECTED` |
+| 같은 모델 · Galaxy Z Fold4 | **`PASS` 3.1x**, top-1 100%, **KL 0.31**, 확률 합 0.982 | `PASS` 1.8x, KL 0 | `CPU_FALLBACK_SUSPECTED` |
+| torchvision `mobilenet_v2` (logits 출력) · Pixel 10 Pro XL | `SLOWER_THAN_CPU` 0.54x, top-1 100% | `SLOWER_THAN_CPU` 0.83x | `CPU_FALLBACK_SUSPECTED` |
+| 같은 모델 · Galaxy Z Fold4 | **`PASS` 3.1x**, top-1 100%, KL 0.0003 | `PASS` 1.9x | `CPU_FALLBACK_SUSPECTED` |
+
+* **CNN에서는 Adreno GPU가 이깁니다:** EmbeddingGemma와 달리 MobileNet V2는 Fold4 GPU가 CPU보다 약 3배 빨랐고 1위도 모두 같았습니다. Pixel(PowerVR)에서는 GPU가 CPU보다 느렸습니다.
+* **1위는 같아도 확률은 흔들립니다:** Fold4 GPU FP16에서 TF 모델의 softmax 출력 합이 0.982~0.999로 줄었고(작은 확률이 0으로 떨어짐), 정규화한 뒤에도 KL이 최대 0.31이었습니다. 1위만 쓰면 문제없지만, 확률값을 임계값으로 쓰는 앱이라면 차이가 납니다. logits를 내는 torchvision 모델에서는 이런 차이가 없었습니다(KL 0.0003).
+* 처음 구현은 확률·logits 판단을 백엔드마다 따로 해서, 합이 0.982인 GPU 출력에 softmax를 한 번 더 걸어 KL을 4.8로 부풀렸습니다. 지금은 CPU 출력으로 한 번만 판단하며, 이 경우를 단위 테스트로 고정했습니다.
+* 정답 라벨 경로도 확인했습니다. 라벨이 분명한 2장(Grace Hopper → military uniform, Welsh springer spaniel)에서 TF 모델은 모든 백엔드에서 Accuracy 50%였습니다(스패니얼을 Brittany spaniel로 분류).
+* 양자화(INT8/UINT8) 출력의 실수 복원은 단위 테스트로만 확인했고, 양자화 분류 모델로 기기에서 돌려 보지는 않았습니다.
 
 ## NPU 전용 모델 파일 검증 (CPU 기준선 모델)
 
@@ -89,7 +127,8 @@ adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
 | `NAN_INF` / `SILENT_ZERO` | 출력에 NaN·Inf가 있거나, CPU 출력은 0이 아닌데 L2가 `1e-4` 미만 |
 | `NO_BASELINE` | CPU 기준선이 실패했거나 비정상이라 비교할 수 없음 |
 | `COSINE_DRIFT` | CPU 대비 Cosine `< 0.99`, 또는 출력 크기가 CPU와 다름 |
-| `REFERENCE_MISMATCH` | 참조 `.npz` 대비 Cosine `< 0.99` (CPU 포함) |
+| `REFERENCE_MISMATCH` | 참조 `.npz` 대비 Cosine `< 0.99`, 분류 모드에서는 참조 점수와 1위가 다름 (CPU 포함) |
+| `TOP1_FLIP` | 분류 모드: 어느 샘플에서든 1위 클래스가 CPU와 다름 (동점은 제외) |
 | `CPU_FALLBACK_SUSPECTED` | NPU 요청이 끝났지만 출력이 CPU와 원소별 `1e-6` 이내로 같음. LiteRT API는 실제 실행 하드웨어를 알려 주지 않으므로 Logcat으로 확인하세요 |
 | `SLOWER_THAN_CPU` / `PASS` | 정밀도는 정상이고 CPU보다 느림 / 빠름 |
 | `INIT_FAILED` | 백엔드를 만드는 중 예외 (Note에 예외 클래스와 메시지) |

@@ -43,6 +43,13 @@ class ProbeController(private val context: Context, private val scope: Coroutine
         private set
 
     var probeText by mutableStateOf(DEFAULT_PROBE_TEXT)
+    var kind by mutableStateOf(ProbeKind.EMBEDDING)
+        private set
+
+    fun selectKind(k: ProbeKind) {
+        kind = k
+        preflight = null
+    }
     val isLiteRtLm: Boolean get() = modelPath.trim().endsWith(".litertlm", ignoreCase = true)
 
     var threads by mutableStateOf(4)
@@ -90,6 +97,7 @@ class ProbeController(private val context: Context, private val scope: Coroutine
         config = ProbeConfig(
             threads = threads, measureRuns = measureRuns, stages = stages,
             text = probeText.ifBlank { DEFAULT_PROBE_TEXT },
+            kind = kind,
         ),
     )
 

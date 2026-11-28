@@ -150,7 +150,8 @@ fun ProbeScreen(c: ProbeController) {
             if (c.rows.isNotEmpty()) {
                 val maxP50 = c.rows.mapNotNull { it.result?.p50LatencyMs }.maxOrNull() ?: 0.0
                 itemsIndexed(c.rows, key = { i, _ -> i }) { _, row ->
-                    StageCard(row, maxP50, hasReference = c.preflight?.referenceSource != null)
+                    StageCard(row, maxP50, hasReference = c.preflight?.referenceSource != null,
+                        kind = c.preflight?.kind ?: ProbeKind.EMBEDDING)
                 }
             }
             c.report?.let { r -> item { ExportCard(ctx, r, c.savedDir) } }
@@ -284,13 +285,17 @@ private fun PreflightCard(pf: Preflight) {
             TensorTable(
                 "Outputs",
                 spec.outputs.map {
-                    Triple(it.name, "${it.dataType} ${it.shapeText}", if (it.isFloat) Severity.OK to "compared" else Severity.WARN to "skipped")
+                    Triple(
+                        it.name, "${if (it.isQuantized) "${it.dataType}→float" else "${it.dataType}"} ${it.shapeText}",
+                        if (it.isCompared) Severity.OK to "compared" else Severity.WARN to "skipped",
+                    )
                 },
             )
         }
         pf.baselineFile?.let {
             KeyValue("CPU baseline", "${it.name}" + (pf.baselineSha256?.let { h -> " · ${h.take(12)}" } ?: ""))
         }
+        KeyValue("Mode", pf.kind.label)
         KeyValue("Input data", pf.inputSource)
         KeyValue("Reference", pf.referenceSource ?: "none (CPU is the only yardstick)")
         KeyValue("Stages", pf.stageNames.joinToString(" → "))
@@ -364,6 +369,14 @@ private fun SettingsCard(c: ProbeController) {
                 val on = s in c.stages
                 FilterChip(selected = on, onClick = { c.toggleStage(s) }, enabled = !c.busy,
                     label = { Text(if (on) "✓ $label" else label) })
+            }
+        }
+        Text("Output type (.tflite)", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ProbeKind.entries.forEach { k ->
+                val on = c.kind == k
+                FilterChip(selected = on, onClick = { c.selectKind(k) }, enabled = !c.busy,
+                    label = { Text(if (on) "✓ ${k.label}" else k.label) })
             }
         }
         Stepper("CPU threads", c.threads, 1..8, !c.busy) { c.threads = it }
@@ -452,7 +465,7 @@ private fun StatusChip(text: String, severity: Severity, small: Boolean = false)
 }
 
 @Composable
-private fun StageCard(row: StageRow, maxP50: Double, hasReference: Boolean) {
+private fun StageCard(row: StageRow, maxP50: Double, hasReference: Boolean, kind: ProbeKind) {
     val r = row.result
     val accent = r?.let { tone(it.status.severity).content } ?: MaterialTheme.colorScheme.outlineVariant
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
@@ -476,7 +489,7 @@ private fun StageCard(row: StageRow, maxP50: Double, hasReference: Boolean) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (r.status.severity != Severity.FAIL) {
                         LatencyBar(r, maxP50)
-                        MetricGrid(r, hasReference)
+                        MetricGrid(r, hasReference, kind)
                     }
                     if (r.note.isNotEmpty()) {
                         Text(r.note, style = MaterialTheme.typography.labelSmall, fontFamily = Mono,
@@ -508,12 +521,21 @@ private fun LatencyBar(r: ProbeBackendResult, maxP50: Double) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MetricGrid(r: ProbeBackendResult, hasReference: Boolean) {
+private fun MetricGrid(r: ProbeBackendResult, hasReference: Boolean, kind: ProbeKind) {
+    fun pct(v: Double?) = if (v == null) "-" else "${Report.fmt(v * 100, 0)}%"
     val cells = buildList {
         add("init" to "${Report.fmt(r.initMs)} ms")
-        add("L2 (min)" to Report.fmt(r.l2Norm, 4))
-        add("cos vs CPU" to Report.fmt(r.cosineVsCpu, 4))
-        if (hasReference) add("cos vs ref" to Report.fmt(r.cosineVsReference, 4))
+        if (kind == ProbeKind.CLASSIFIER) {
+            add("top-1 vs CPU" to pct(r.top1VsCpu))
+            add("top-5 overlap" to pct(r.top5Overlap))
+            add("max KL" to Report.fmt(r.maxKl, 4))
+            r.top1VsReference?.let { add("top-1 vs ref" to pct(it)) }
+            r.accuracy?.let { add("accuracy" to pct(it)) }
+        } else {
+            add("L2 (min)" to Report.fmt(r.l2Norm, 4))
+            add("cos vs CPU" to Report.fmt(r.cosineVsCpu, 4))
+            if (hasReference) add("cos vs ref" to Report.fmt(r.cosineVsReference, 4))
+        }
         add("PSS Δ" to "${Report.fmt(r.pssDeltaMb)} MB")
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

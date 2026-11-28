@@ -6,30 +6,33 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Where a report was made. Passed in so report formatting can be unit-tested off-device. */
+data class RunEnv(val api: Int, val android: String, val litert: String, val litertLm: String) {
+    companion object {
+        fun current() = RunEnv(
+            Build.VERSION.SDK_INT, Build.VERSION.RELEASE ?: "?", BuildConfig.LITERT_VERSION, BuildConfig.LITERTLM_VERSION,
+        )
+    }
+}
+
 object Report {
 
-    fun markdown(r: TruthProbeReport): String = buildString {
+    fun markdown(r: TruthProbeReport, env: RunEnv = RunEnv.current()): String = buildString {
         val pf = r.preflight
-        val hasRef = pf.referenceSource != null
         appendLine("### LiteRT Truth Probe Report")
-        appendLine("- **Device:** `${r.device}` (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
+        appendLine("- **Device:** `${r.device}` (Android ${env.android}, API ${env.api})")
         appendLine("- **Model:** `${pf.modelFile.name}` (${mb(pf.sizeBytes)}, sha256 `${pf.sha256.take(12)}`)")
         pf.baselineFile?.let { appendLine("- **CPU baseline model:** `${it.name}` (sha256 `${pf.baselineSha256?.take(12)}`)") }
-        appendLine("- **Runtime:** LiteRT `${BuildConfig.LITERT_VERSION}`, LiteRT-LM `${BuildConfig.LITERTLM_VERSION}`")
+        appendLine("- **Runtime:** LiteRT `${env.litert}`, LiteRT-LM `${env.litertLm}`")
         appendLine("- **Inputs:** ${pf.inputSource}" + (pf.referenceSource?.let { " · **Reference:** $it" } ?: ""))
-        appendLine("- **Settings:** CPU ${r.config.threads} threads, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs")
+        appendLine("- **Settings:** ${pf.kind.label} mode, CPU ${r.config.threads} threads, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs")
         appendLine()
-        append("| Backend | Status | Init (ms) | p50 (ms) | L2 Norm | Cos vs CPU |")
-        if (hasRef) append(" Cos vs Ref |")
-        appendLine(" PSS Δ (MB) | Note |")
-        append("| :--- | :---: | ---: | ---: | ---: | ---: |")
-        if (hasRef) append(" ---: |")
-        appendLine(" ---: | :--- |")
+        val cols = columns(pf, r.results)
+        appendLine("| " + cols.joinToString(" | ") { it.header } + " |")
+        appendLine("| " + cols.joinToString(" | ") { it.align } + " |")
         for (x in r.results) {
-            val note = listOfNotNull(x.speedVsCpu?.let { fmt(it, 2) + "x vs CPU" }, x.note.ifEmpty { null }).joinToString("; ")
-            append("| ${x.backendName} | **${x.status}** | ${fmt(x.initMs)} | ${fmt(x.p50LatencyMs)} | ${fmt(x.l2Norm, 4)} | ${fmt(x.cosineVsCpu, 4)} |")
-            if (hasRef) append(" ${fmt(x.cosineVsReference, 4)} |")
-            appendLine(" ${fmt(x.pssDeltaMb)} | ${note.replace("|", "/")} |")
+            // One table row: a pipe or line break in a native error message must not split it.
+            appendLine("| " + cols.joinToString(" | ") { it.value(x).replace("|", "/").replace(Regex("\\s+"), " ") } + " |")
         }
         if (pf.warnings.isNotEmpty() || pf.notes.isNotEmpty()) {
             appendLine()
@@ -38,17 +41,44 @@ object Report {
         }
     }
 
-    fun json(r: TruthProbeReport): String = buildString {
+    private class Column(val header: String, val align: String, val value: (ProbeBackendResult) -> String)
+
+    private fun pct(v: Double?): String = if (v == null || v.isNaN()) "-" else String.format(Locale.US, "%.0f%%", v * 100)
+
+    /** Embedding mode compares vectors (L2, cosine); classifier mode compares class scores (top-1, top-5, KL). */
+    private fun columns(pf: Preflight, results: List<ProbeBackendResult>): List<Column> = buildList {
+        add(Column("Backend", ":---") { it.backendName })
+        add(Column("Status", ":---:") { "**${it.status}**" })
+        add(Column("Init (ms)", "---:") { fmt(it.initMs) })
+        add(Column("p50 (ms)", "---:") { fmt(it.p50LatencyMs) })
+        if (pf.kind == ProbeKind.CLASSIFIER) {
+            add(Column("Top-1 vs CPU", "---:") { pct(it.top1VsCpu) })
+            add(Column("Top-5 overlap", "---:") { pct(it.top5Overlap) })
+            add(Column("max KL", "---:") { fmt(it.maxKl, 4) })
+            if (results.any { it.top1VsReference != null }) add(Column("Top-1 vs Ref", "---:") { pct(it.top1VsReference) })
+            if (results.any { it.accuracy != null }) add(Column("Accuracy", "---:") { pct(it.accuracy) })
+        } else {
+            add(Column("L2 Norm", "---:") { fmt(it.l2Norm, 4) })
+            add(Column("Cos vs CPU", "---:") { fmt(it.cosineVsCpu, 4) })
+            if (pf.referenceSource != null) add(Column("Cos vs Ref", "---:") { fmt(it.cosineVsReference, 4) })
+        }
+        add(Column("PSS Δ (MB)", "---:") { fmt(it.pssDeltaMb) })
+        add(Column("Note", ":---") { x ->
+            listOfNotNull(x.speedVsCpu?.let { fmt(it, 2) + "x vs CPU" }, x.note.ifEmpty { null }).joinToString("; ")
+        })
+    }
+
+    fun json(r: TruthProbeReport, env: RunEnv = RunEnv.current()): String = buildString {
         val pf = r.preflight
         append("{")
-        append("\"device\":${str(r.device)},\"api\":${Build.VERSION.SDK_INT},\"android\":${str(Build.VERSION.RELEASE)},")
-        append("\"litert\":${str(BuildConfig.LITERT_VERSION)},\"litertlm\":${str(BuildConfig.LITERTLM_VERSION)},")
+        append("\"device\":${str(r.device)},\"api\":${env.api},\"android\":${str(env.android)},")
+        append("\"litert\":${str(env.litert)},\"litertlm\":${str(env.litertLm)},")
         append("\"model\":${str(pf.modelFile.name)},\"modelBytes\":${pf.sizeBytes},\"modelSha256\":${str(pf.sha256)},")
         append("\"baselineModel\":${pf.baselineFile?.let { str(it.name) } ?: "null"},")
         append("\"baselineSha256\":${pf.baselineSha256?.let { str(it) } ?: "null"},")
         append("\"signature\":${pf.spec?.signatureKey?.let { str(it) } ?: "null"},")
         append("\"inputs\":${str(pf.inputSource)},\"reference\":${pf.referenceSource?.let { str(it) } ?: "null"},")
-        append("\"samples\":${pf.sampleCount},")
+        append("\"samples\":${pf.sampleCount},\"kind\":\"${pf.kind}\",")
         append("\"settings\":{\"threads\":${r.config.threads},\"warmupRuns\":${r.config.warmupRuns},\"measureRuns\":${r.config.measureRuns}},")
         append("\"warnings\":[${pf.warnings.joinToString(",") { str(it) }}],")
         append("\"notes\":[${pf.notes.joinToString(",") { str(it) }}],")
@@ -58,6 +88,8 @@ object Report {
             append("{\"backend\":${str(x.backendName)},\"status\":\"${x.status}\",\"initMs\":${num(x.initMs)},")
             append("\"p50Ms\":${num(x.p50LatencyMs)},\"l2Norm\":${num(x.l2Norm)},\"cosineVsCpu\":${num(x.cosineVsCpu)},")
             append("\"cosineVsReference\":${num(x.cosineVsReference)},\"speedVsCpu\":${num(x.speedVsCpu)},")
+            append("\"top1VsCpu\":${num(x.top1VsCpu)},\"top5Overlap\":${num(x.top5Overlap)},\"maxKl\":${num(x.maxKl)},")
+            append("\"top1VsReference\":${num(x.top1VsReference)},\"accuracy\":${num(x.accuracy)},")
             append("\"pssDeltaMb\":${num(x.pssDeltaMb)},\"note\":${str(x.note)}}")
         }
         append("]}")
