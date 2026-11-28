@@ -50,6 +50,16 @@ iOS SwiftPM(`Package.swift`)에 공식 `https://github.com/google-ai-edge/LiteRT
 (주의: `google-ai-edge/LiteRT` 모노레포 대신 `LiteRT-Swift` 패키지를 사용할 것)
 ```
 
+## 6. `truth-probe` 테스트 모델 준비 & ADB 빌드 세팅
+
+```text
+Hugging Face 또는 공개 저장소에서 테스트용 경량 `.tflite`(또는 `.litertlm`) 모델을 내려받아
+Android 기기의 `/data/local/tmp/model.tflite`로 `adb push`하고,
+`truth-probe/` Android 프로젝트를 Gradle로 빌드·설치한 뒤
+`adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity --es model_path /data/local/tmp/model.tflite --ez auto_run true`로
+자동 실행하고 Logcat에서 결과를 수집하는 셸 커맨드 순서를 알려줘.
+```
+
 ---
 
 ## 🔗 공식 문서 바로가기

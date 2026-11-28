@@ -27,6 +27,14 @@
 
 ---
 
+## 🛠️ 실전 샘플: LiteRT 기기 진실 탐지기 ([`truth-probe/`](./truth-probe/))
+
+* 새 기기나 새 LiteRT 버전에서 **"내 모델이 진짜 NPU/GPU를 타는지, GPU에서 0벡터/NaN이 터지지 않는지"**를 **권한 0개·오버레이 없이** 4단계(`CPU 4T` → `GPU Default` → `GPU FP32` → `NPU Explicit`)로 순차 계측하는 최소 진단 앱입니다.
+* [`TruthProbeRunner.kt`](./truth-probe/app/src/main/java/io/github/kakasolg/truthprobe/TruthProbeRunner.kt)가 `Init`, `p50`, `L2 Norm`, `Cosine vs CPU`, `PSS Δ`를 자동 판정하고, [`MainActivity.kt`](./truth-probe/app/src/main/java/io/github/kakasolg/truthprobe/MainActivity.kt)에서 GitHub Issue용 Markdown 표 복사 및 `adb shell am start ... --ez auto_run true` CLI 자동화를 지원합니다.
+* 모델 파일은 포함하지 않습니다. `adb push your_model.tflite /data/local/tmp/model.tflite`로 넣고 바로 실행하세요([모델 준비 AI 위임 프롬프트](./ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)).
+
+---
+
 ## Frame 01. 하드웨어 경로 라우팅: "NPU를 요청했다고 NPU에서 도는 게 아니다"
 
 ### 1) 기존 방식의 한계
