@@ -18,14 +18,15 @@ import com.google.ai.edge.litertlm.InputData
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.File
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.Locale
 import kotlin.random.Random
 
@@ -33,8 +34,11 @@ enum class Severity { OK, WARN, BAD, FAIL }
 
 enum class ProbeStatus(val severity: Severity, val meaning: String) {
     BASE(Severity.OK, "Healthy CPU baseline. Later backends are compared with it."),
-    PASS(Severity.OK, "Output matches CPU and runs faster than CPU."),
+    PASS(Severity.OK, "Output matches CPU and is not slower than CPU (LLM mode allows 5% for decode speed)."),
     SLOWER_THAN_CPU(Severity.WARN, "Output is correct, but slower than the CPU baseline."),
+    SPEED_UNKNOWN(Severity.WARN, "Output is correct, but a decode speed is missing, so speed was not compared."),
+    WRONG_LIKE_CPU(Severity.WARN, "An answer fails its check, and CPU fails the same one: not blamed on this backend, and not a pass."),
+    SKIPPED(Severity.WARN, "Not run, because an earlier backend stalled in this process."),
     CPU_FALLBACK_SUSPECTED(Severity.WARN, "The NPU request finished, but the output is identical to CPU: it most likely ran on CPU."),
     NO_BASELINE(Severity.WARN, "The CPU baseline failed or was unhealthy, so there is nothing to compare against."),
     NAN_INF(Severity.BAD, "Output contains NaN or Inf, and no error was raised."),
@@ -46,6 +50,7 @@ enum class ProbeStatus(val severity: Severity, val meaning: String) {
     DEGENERATE_OUTPUT(Severity.BAD, "Generated text is empty, repeats itself, or contains broken characters, and no error was raised."),
     INIT_FAILED(Severity.FAIL, "The backend could not be created: it threw an exception during setup."),
     RUN_FAILED(Severity.FAIL, "The backend was created, but running the model threw an exception."),
+    TIMED_OUT(Severity.FAIL, "A model call made no progress within its time limit. The report keeps what finished before that."),
 }
 
 enum class Stage(val tfliteOnly: Boolean = false) {
@@ -68,6 +73,16 @@ data class ProbeConfig(
     val text: String = DEFAULT_PROBE_TEXT,
     /** How a .tflite output is compared: as a vector (cosine) or as class scores (top-1, top-5, KL). */
     val kind: ProbeKind = ProbeKind.EMBEDDING,
+    /** LLM mode: `ExperimentalFlags.gpuUseIrModel` for the GPU stages; null leaves the runtime default. */
+    val gpuIrModel: Boolean? = null,
+    /** LLM mode: LiteRT-LM benchmark info. Off leaves speeds empty (only wall-clock times are saved). */
+    val benchmark: Boolean = true,
+    /** .litertlm: delete a backend's compile cache before creating its engine. */
+    val freshCache: Boolean = false,
+    /** LLM mode time limits, in seconds: engine creation, waiting for the first token, and the rest of a reply. */
+    val initTimeoutS: Int = 300,
+    val firstTokenTimeoutS: Int = 60,
+    val generationTimeoutS: Int = 180,
 )
 
 enum class ProbeKind(val label: String) {
@@ -173,7 +188,20 @@ data class TruthProbeReport(
     val outputs: Map<String, Map<String, Pair<IntArray, FloatArray>>>,
     /** LLM mode: backend name -> one greedy run per prompt. */
     val texts: Map<String, List<Verdict.LlmRun>> = emptyMap(),
+    /** Set on a report written while the run was still going. */
+    val partial: String? = null,
+    /** The backend that stalled; nothing else should run in this process afterwards. */
+    val stalledStage: String? = null,
 )
+
+/**
+ * LiteRT-LM compile cache for one experiment cell. Model, runtime version, mode, backend stage and the IrModel
+ * request each get their own folder, so no run can pick up what another one compiled.
+ */
+fun compileCachePath(mode: String, runtime: String, modelSha256: String, stage: Stage, gpuIrModel: Boolean?): String {
+    val ir = if (gpuIrModel == null || !(stage == Stage.GPU_DEFAULT || stage == Stage.GPU_FP32)) "" else "-ir-" + if (gpuIrModel) "on" else "off"
+    return "litertlm/$mode/$runtime/${modelSha256.take(12)}/${stage.name.lowercase(Locale.US)}$ir"
+}
 
 /** Fixed prompts for LLM mode (short answers in English and Korean); see [Verdict.BUILTIN_PROMPTS]. */
 val LLM_PROMPTS = Verdict.BUILTIN_PROMPTS.map { it.text }
@@ -197,6 +225,7 @@ class TruthProbeRunner(
 ) {
     companion object {
         private const val DETERMINISTIC_SEED = 42
+        private const val LOGGED_CALLBACKS = 3
 
         /** path|size|mtime -> sha256, so checking a model twice does not hash 100+ MB twice. */
         private val shaCache = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -234,6 +263,7 @@ class TruthProbeRunner(
         referenceNpz: File?,
         device: String,
         baselineModel: File? = null,
+        journal: RunJournal? = null,
         onEvent: suspend (ProbeEvent) -> Unit = {},
     ): TruthProbeReport = withContext(Dispatchers.Default) {
         val prepared = prepare(modelFile, inputsNpz, referenceNpz, baselineModel)
@@ -248,25 +278,63 @@ class TruthProbeRunner(
         val results = mutableListOf<ProbeBackendResult>()
         val outputs = linkedMapOf<String, Map<String, Pair<IntArray, FloatArray>>>()
 
+        var stalled: String? = null
+        val env = RunEnv.current()
+        fun snapshot(partial: String?) = TruthProbeReport(
+            device, pf, config, results.toList(), outputs.toMap(), texts.toMap(), partial, stalled,
+        )
+        journal?.log("run started: ${pf.modelFile.name} sha256 ${pf.sha256}, LiteRT-LM ${env.litertLm}, stages $stages, $config")
+        journal?.saveReport(snapshot("no backend has finished yet"), env)
+
         for ((index, stage) in stages.withIndex()) {
             val name = stageName(stage, pf.isLiteRtLm, pf.baselineFile != null, isLlm)
+            if (stalled != null) {
+                val skipped = ProbeBackendResult(
+                    backendName = name, status = ProbeStatus.SKIPPED, initMs = null, p50LatencyMs = null, l2Norm = null,
+                    cosineVsCpu = null, cosineVsReference = null, speedVsCpu = null, pssDeltaMb = null,
+                    note = "$stalled stalled earlier in this process; force-stop the app and run this backend alone",
+                )
+                results += skipped
+                journal?.log("$name skipped")
+                journal?.saveReport(snapshot("${results.size} of ${stages.size} backends listed"), env)
+                onEvent(ProbeEvent.StageFinished(index, skipped))
+                continue
+            }
             // With a baseline model, the CPU stage runs that file instead of the model under test.
             val stageFile = if (stage == Stage.CPU && pf.baselineFile != null) pf.baselineFile else modelFile
+            val stageSha = if (stageFile == pf.baselineFile) pf.baselineSha256.orEmpty() else pf.sha256
+            // LLM mode: prompts that finished, kept even when a later one stalls or throws.
+            val finished = CopyOnWriteArrayList<Verdict.LlmRun>()
+            journal?.log("stage ${index + 1}/${stages.size} started: $name")
             onEvent(ProbeEvent.StageStarted(index, name))
             Log.i("TruthProbe", "stage ${index + 1}/${stages.size} started: $name")
             val pssBefore = currentPssKb()
             val result = try {
                 if (isLlm) {
-                    val (initMs, runs) = measureLlm(stageFile, stage)
+                    val outcome = measureLlm(stageFile, stageSha, stage, journal) { run ->
+                        finished += run
+                        journal?.saveTexts(name, finished)
+                    }
+                    val (initMs, runs) = outcome.value
                     val pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0
-                    val verdict = Verdict.judgeLlm(name, stage, initMs, runs, pssDeltaMb, llmBaseline)
+                    var verdict = Verdict.judgeLlm(name, stage, initMs, runs, pssDeltaMb, llmBaseline)
+                    outcome.cleanupStall?.let { stall ->
+                        stalled = name
+                        verdict = verdict.copy(
+                            note = listOf(verdict.note, "${stall.message} after all prompts finished")
+                                .filter { it.isNotEmpty() }.joinToString("; "),
+                        )
+                        journal?.log("$name: ${stall.message}")
+                    }
                     if (stage == Stage.CPU && runs.any { Verdict.degenerateReason(it) == null }) llmBaseline = runs
                     texts[name] = runs
                     results += verdict
+                    journal?.log("$name finished: ${verdict.status}")
+                    journal?.saveReport(snapshot("${results.size} of ${stages.size} backends listed"), env)
                     onEvent(ProbeEvent.StageFinished(index, verdict))
                     continue
                 }
-                val measured = if (pf.isLiteRtLm) measureLiteRtLm(stageFile, stage) else {
+                val measured = if (pf.isLiteRtLm) measureLiteRtLm(stageFile, stageSha, stage) else {
                     val spec = if (stageFile == modelFile) pf.spec!! else prepared.baselineSpec!!
                     measureTflite(stageFile, spec, prepared.samples, stage)
                 }
@@ -292,21 +360,30 @@ class TruthProbeRunner(
                 // RunFailure marks an exception after the backend was created; anything else failed in setup.
                 val t = if (failure is RunFailure) failure.cause ?: failure else failure
                 Log.w("TruthProbe", "$name failed", t)
+                journal?.log("$name failed: ${t::class.java.simpleName}: ${t.message}")
+                if (t is StallException) stalled = name
+                if (finished.isNotEmpty()) texts[name] = finished.toList()
                 ProbeBackendResult(
                     backendName = name,
-                    status = if (failure is RunFailure) ProbeStatus.RUN_FAILED else ProbeStatus.INIT_FAILED,
+                    status = when {
+                        t is StallException -> ProbeStatus.TIMED_OUT
+                        failure is RunFailure -> ProbeStatus.RUN_FAILED
+                        else -> ProbeStatus.INIT_FAILED
+                    },
                     initMs = null, p50LatencyMs = null, l2Norm = null, cosineVsCpu = null,
                     cosineVsReference = null, speedVsCpu = null,
                     pssDeltaMb = (currentPssKb() - pssBefore) / 1024.0,
                     // Keep the whole message: the useful part of a native error is often at the end.
                     note = listOfNotNull(t::class.java.simpleName, t.message?.replace(Regex("\\s+"), " ")?.take(600))
-                        .joinToString(": "),
+                        .joinToString(": ") + if (isLlm) " (${finished.size} of ${llmPrompts().size} prompts finished)" else "",
                 )
             }
             results += result
+            journal?.log("$name finished: ${result.status}")
+            journal?.saveReport(snapshot("${results.size} of ${stages.size} backends listed"), env)
             onEvent(ProbeEvent.StageFinished(index, result))
         }
-        TruthProbeReport(device, pf, config, results, outputs, texts)
+        snapshot(null)
     }
 
     private fun stageName(stage: Stage, liteRtLm: Boolean, hasBaseline: Boolean, llm: Boolean = false): String =
@@ -699,71 +776,124 @@ class TruthProbeRunner(
         }
     }
 
-    /** Isolate compiled caches per mode and stage so e.g. GPU default and GPU FP32 cannot reuse each other's cache. */
-    private fun stageCacheDir(mode: String, stage: Stage): File =
-        File(cacheDir, "litertlm/$mode/${stage.name.lowercase(Locale.US)}").apply { mkdirs() }
+    private fun stageCacheDir(mode: String, modelSha256: String, stage: Stage): File {
+        val dir = File(cacheDir, compileCachePath(mode, BuildConfig.LITERTLM_VERSION, modelSha256, stage, config.gpuIrModel))
+        if (config.freshCache) dir.deleteRecursively()
+        return dir.apply { mkdirs() }
+    }
 
-    /** One engine per backend; each prompt gets a fresh conversation so earlier answers do not leak in. */
+    /**
+     * One engine per backend; each prompt gets a fresh conversation so earlier answers do not leak in.
+     * Native calls run under a [Watchdog]; [onRun] receives each measured prompt as soon as it is complete.
+     */
     @OptIn(ExperimentalApi::class)
-    private fun measureLlm(file: File, stage: Stage): Pair<Double, List<Verdict.LlmRun>> {
-        ExperimentalFlags.enableBenchmark = true
-        val backend = when (stage) {
-            Stage.CPU -> Backend.CPU()
-            Stage.GPU_DEFAULT, Stage.GPU_FP32 -> Backend.GPU()
-            Stage.NPU -> Backend.NPU(nativeLibraryDir = nativeLibraryDir)
-        }
-        val t0 = System.nanoTime()
-        val engine = Engine(
-            EngineConfig(
-                modelPath = file.absolutePath,
-                backend = backend,
-                cacheDir = stageCacheDir("llm", stage).absolutePath,
-                // Prompts are short and answers capped; a small KV cache keeps memory down on 8-12 GB phones.
-                maxNumTokens = 1024,
-                activationDataType = if (stage == Stage.GPU_FP32) ActivationDataType.FLOAT32 else null,
-            ),
-        )
-        try {
-            engine.initialize()
-            val initMs = (System.nanoTime() - t0) / 1e6
-            Log.i("TruthProbe", "LLM engine ready on $stage in ${initMs.toInt()} ms")
-            return runPhase {
-                val prompts = llmPrompts()
-                repeat(config.warmupRuns) { generate(engine, prompts[0].text, 8) }
-                initMs to prompts.mapIndexed { i, p ->
-                    generate(engine, p.text, LLM_MAX_OUTPUT_TOKENS).copy(check = p.check).also {
-                        Log.i(
-                            "TruthProbe",
-                            "LLM $stage prompt ${i + 1}/${prompts.size}: ${it.chunks.size} chunks, " +
-                                "ttft ${it.ttftMs.toInt()} ms, decode ${"%.1f".format(Locale.US, it.decodeTps)} tok/s",
-                        )
+    private fun measureLlm(
+        file: File,
+        modelSha256: String,
+        stage: Stage,
+        journal: RunJournal?,
+        onRun: (Verdict.LlmRun) -> Unit,
+    ): Watchdog.Outcome<Pair<Double, List<Verdict.LlmRun>>> {
+        val watchdog = Watchdog(onPhase = {
+            Log.i("TruthProbe", "$stage phase: $it")
+            journal?.log("$stage phase: $it")
+        })
+        return watchdog.run {
+            val gpu = stage == Stage.GPU_DEFAULT || stage == Stage.GPU_FP32
+            // Both flags are process-wide: set them for every engine so one run's choice cannot leak into the next.
+            ExperimentalFlags.enableBenchmark = config.benchmark
+            ExperimentalFlags.gpuUseIrModel = if (gpu) config.gpuIrModel else null
+            val backend = when (stage) {
+                Stage.CPU -> Backend.CPU()
+                Stage.GPU_DEFAULT, Stage.GPU_FP32 -> Backend.GPU()
+                Stage.NPU -> Backend.NPU(nativeLibraryDir = nativeLibraryDir)
+            }
+            val cache = stageCacheDir("llm", modelSha256, stage)
+            journal?.log(
+                "$stage engine config: cacheDir ${cache.path} (${cache.list()?.size ?: 0} files), " +
+                    "gpuUseIrModel ${ExperimentalFlags.gpuUseIrModel}, benchmark ${config.benchmark}",
+            )
+            enter("engine init", config.initTimeoutS * 1000L)
+            val t0 = System.nanoTime()
+            val engine = Engine(
+                EngineConfig(
+                    modelPath = file.absolutePath,
+                    backend = backend,
+                    cacheDir = cache.absolutePath,
+                    // Prompts are short and answers capped; a small KV cache keeps memory down on 8-12 GB phones.
+                    maxNumTokens = 1024,
+                    activationDataType = if (stage == Stage.GPU_FP32) ActivationDataType.FLOAT32 else null,
+                ),
+            )
+            try {
+                engine.initialize()
+                val initMs = (System.nanoTime() - t0) / 1e6
+                Log.i("TruthProbe", "LLM engine ready on $stage in ${initMs.toInt()} ms")
+                journal?.log("$stage engine ready in ${initMs.toInt()} ms")
+                runPhase {
+                    val prompts = llmPrompts()
+                    repeat(config.warmupRuns) { generate(engine, prompts[0].text, 8, "warm-up ${it + 1}", journal) {} }
+                    val runs = prompts.mapIndexed { i, p ->
+                        val label = "prompt ${i + 1}/${prompts.size}"
+                        generate(engine, p.text, LLM_MAX_OUTPUT_TOKENS, label, journal) { run ->
+                            Log.i(
+                                "TruthProbe",
+                                "LLM $stage $label: ${run.chunks.size} chunks, " +
+                                    "ttft ${Report.fmt(run.ttftMs, 0)} ms, decode ${Report.fmt(run.decodeTps)} tok/s",
+                            )
+                            if (!abandoned) onRun(run.copy(check = p.check))
+                        }.copy(check = p.check)
                     }
+                    (initMs to runs).also { publish(it) }
+                }
+            } finally {
+                // An abandoned engine is left alone: closing it could block or touch a call that is still running.
+                if (!abandoned) {
+                    enter("engine close", config.generationTimeoutS * 1000L)
+                    runCatching { engine.close() }
                 }
             }
-        } finally {
-            runCatching { engine.close() }
         }
     }
 
+    /** One greedy reply. [onComplete] gets the run before the conversation is closed. */
     @OptIn(ExperimentalApi::class)
-    private fun generate(engine: Engine, prompt: String, maxTokens: Int): Verdict.LlmRun {
+    private fun Watchdog.Scope<*>.generate(
+        engine: Engine,
+        prompt: String,
+        maxTokens: Int,
+        label: String,
+        journal: RunJournal?,
+        onComplete: (Verdict.LlmRun) -> Unit,
+    ): Verdict.LlmRun {
+        val stepMs = config.generationTimeoutS * 1000L
+        enter("$label: create conversation", stepMs)
         val conversation = engine.createConversation(
             ConversationConfig(samplerConfig = SamplerConfig(1, 1.0, 0.0, 0), maxOutputToken = maxTokens),
         )
         try {
-            val chunks = mutableListOf<String>()
-            val answer = StringBuilder()
+            val chunks = Collections.synchronizedList(mutableListOf<String>())
+            val answer = StringBuffer()
             val done = CountDownLatch(1)
             var error: Throwable? = null
             var firstMs = Double.NaN
+            // Started before the send call, so a call that never returns is caught too.
+            enter("$label: waiting for first token", config.firstTokenTimeoutS * 1000L)
             val t0 = System.nanoTime()
             conversation.sendMessageAsync(prompt, object : MessageCallback {
                 override fun onMessage(message: Message) {
-                    if (firstMs.isNaN()) firstMs = (System.nanoTime() - t0) / 1e6
+                    if (firstMs.isNaN()) {
+                        firstMs = (System.nanoTime() - t0) / 1e6
+                        advance("$label: generating", stepMs)
+                    }
                     val content = message.contents.toString()
                     val channels = message.channels.values.joinToString("")
+                    // The first callbacks as received, before any joining, to tell a recording bug from model output.
+                    if (chunks.size < LOGGED_CALLBACKS) {
+                        journal?.log("$label callback ${chunks.size + 1}: content '${content.take(80)}' channels '${channels.take(80)}'")
+                    }
                     // Keep channels in chunks so degenerate loops or diffs there remain visible,
-                    // while answer checks inspect only the final response contents when present.
+                    // while answer checks inspect only the final response contents.
                     answer.append(content)
                     chunks += content + channels
                 }
@@ -773,26 +903,35 @@ class TruthProbeRunner(
                     done.countDown()
                 }
             })
-            if (!done.await(10, TimeUnit.MINUTES)) error("generation did not finish within 10 minutes")
+            // No timeout here: the watchdog gives up on this thread if the reply never ends.
+            done.await()
             error?.let { throw it }
             val totalMs = (System.nanoTime() - t0) / 1e6
-            val bench = runCatching { conversation.getBenchmarkInfo() }.getOrNull()
-            return Verdict.LlmRun(
+            enter("$label: benchmark info", stepMs)
+            val bench = if (config.benchmark) runCatching { conversation.getBenchmarkInfo() }.getOrNull() else null
+            // Speeds come from the benchmark only: callbacks are not tokens, so they give no comparable rate.
+            val run = Verdict.LlmRun(
                 prompt = prompt,
-                chunks = chunks,
-                ttftMs = bench?.timeToFirstTokenInSecond?.times(1000) ?: firstMs,
+                chunks = chunks.toList(),
+                ttftMs = bench?.timeToFirstTokenInSecond?.times(1000) ?: Double.NaN,
                 prefillTps = bench?.lastPrefillTokensPerSecond ?: Double.NaN,
-                decodeTps = bench?.lastDecodeTokensPerSecond
-                    ?: if (chunks.size > 1) (chunks.size - 1) / ((totalMs - firstMs) / 1000) else Double.NaN,
-                decodeTokens = bench?.lastDecodeTokenCount ?: chunks.size,
-                answerText = answer.toString().takeIf { it.isNotBlank() },
+                decodeTps = bench?.lastDecodeTokensPerSecond ?: Double.NaN,
+                decodeTokens = bench?.lastDecodeTokenCount,
+                answerText = answer.toString(),
+                firstCallbackMs = firstMs,
+                totalMs = totalMs,
             )
+            onComplete(run)
+            return run
         } finally {
-            runCatching { conversation.close() }
+            if (!abandoned) {
+                enter("$label: close conversation", stepMs)
+                runCatching { conversation.close() }
+            }
         }
     }
 
-    private fun measureLiteRtLm(modelFile: File, stage: Stage): Measured {
+    private fun measureLiteRtLm(modelFile: File, modelSha256: String, stage: Stage): Measured {
         val backend = when (stage) {
             Stage.CPU -> Backend.CPU()
             Stage.GPU_DEFAULT -> Backend.GPU()
@@ -805,7 +944,7 @@ class TruthProbeRunner(
                 modelPath = modelFile.absolutePath,
                 backend = backend,
                 visionBackend = backend,
-                cacheDir = stageCacheDir("embedding", stage).absolutePath,
+                cacheDir = stageCacheDir("embedding", modelSha256, stage).absolutePath,
                 // No maxInputLength: the engine picks from the model's own signatures. A fixed 256
                 // fails on models whose longest text signature is shorter (e.g. 128).
             ),

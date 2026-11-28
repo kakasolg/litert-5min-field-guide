@@ -20,7 +20,7 @@
      --es model_path /data/local/tmp/model.tflite --ez auto_run true
    adb logcat -s TruthProbe
    ```
-3. Logcat에 Markdown 표, `JSON: {...}`, `SAVED: <폴더>`가 찍힙니다. 저장 폴더에는 `report.md`, `report.json`, 백엔드별 출력 `outputs_<backend>.npz`가 있습니다:
+3. Logcat에 `RUN DIR: <폴더>`가 먼저 찍히고, 끝나면 Markdown 표, `JSON: {...}`, `SAVED: <폴더>`가 찍힙니다. 저장 폴더에는 `report.md`, `report.json`, 백엔드별 출력 `outputs_<backend>.npz`(LLM은 `.txt`), 단계별 시각을 남기는 `progress.log`가 있습니다. 보고서는 백엔드가 하나 끝날 때마다 *Partial report*로 먼저 저장되므로, 중간에 멈추거나 죽어도 그때까지의 결과가 남습니다:
    ```bash
    adb pull /sdcard/Android/data/io.github.kakasolg.truthprobe/files/runs/
    ```
@@ -35,7 +35,15 @@
 | `--es kind classifier` | `.tflite` 출력을 클래스 점수로 비교 (top-1·top-5·KL. 아래 참고). 기본은 `embedding` |
 | `--es baseline_model` | CPU 단계만 이 파일로 돌림 (NPU 전용 모델 파일을 검증할 때. 아래 참고) |
 | `--es text` | `.litertlm` 임베딩 모델이 임베딩할 문장, LLM 모드에서는 내장 프롬프트 대신 쓸 프롬프트 |
+| `--es stages` | 돌릴 백엔드 (`gpu_default,gpu_fp32,npu` 중 쉼표로. CPU는 항상 포함) |
+| `--ei warmup` | 워밍업 횟수 (기본 1, 0~5) |
+| `--ez fresh_cache true` | `.litertlm`: 백엔드의 컴파일 캐시를 지우고 시작 |
+| `--es gpu_ir_model` | LLM 모드: `ExperimentalFlags.gpuUseIrModel`을 `on` / `off` / `default`(기본)로 |
+| `--ez benchmark false` | LLM 모드: LiteRT-LM 벤치마크 정보를 끔 (속도는 비고 벽시계 시간만 저장) |
+| `--ei init_timeout_s` / `--ei first_token_timeout_s` / `--ei generation_timeout_s` | LLM 모드 제한 시간: 엔진 생성(기본 300초) / 첫 토큰(60초) / 그 밖의 각 단계(180초) |
 | `--ez auto_run true` | 바로 실행 |
+
+`kind`, `stages`, `gpu_ir_model`의 값이 틀리면 기본값으로 대신하지 않고 인텐트를 거부합니다. 실행 중에 온 설정 인텐트도 무시합니다.
 
 > 테스트 모델 다운로드/변환 및 Android Studio Gradle 빌드 세팅이 필요하다면 [AI 위임 프롬프트 모음](../ai-delegation/starter-prompts.md#6-truth-probe-테스트-모델-준비--adb-빌드-세팅)을 사용하세요.
 
@@ -48,7 +56,9 @@
 ```
 
 * `NpzTest`: numpy가 쓴 픽스처([`make_fixtures.py`](./app/src/test/resources/npz/make_fixtures.py))로 int8~64·uint·bool·float16/32/64·스칼라·압축·`.npy` 2.0 형식을 읽고, Fortran 순서·빅엔디언·문자열·배열 없는 파일은 거부하는지, 쓰기→읽기 왕복과 `samples/`의 예시 파일을 확인합니다.
-* `LlmVerdictTest`: Fold4에서 실제로 나온 Gemma 4 답(표현은 다르지만 맞는 답)이 통과하는지, 틀린 답·반복 출력은 잡는지, CPU도 틀린 문제는 백엔드 탓으로 돌리지 않는지 확인합니다.
+* `LlmVerdictTest`: Fold4에서 실제로 나온 Gemma 4 답(표현은 다르지만 맞는 답)이 통과하는지, 틀린 답·반복 출력(Pixel에서 실제로 본 번갈아 반복 포함)은 잡는지, CPU도 틀린 문제는 백엔드 탓으로 돌리지 않되 통과시키지도 않는지, 속도를 못 쟀으면 `PASS`가 아닌지 확인합니다.
+* `WatchdogTest`: 돌아오지 않는 호출이 단계 이름과 함께 보고되는지, 정리 단계에서 멈추면 결과를 남기는지, 늦게 깨어난 작업 스레드가 다음 단계로 가지 않는지 확인합니다.
+* `RetestSupportTest`: 틀린 인텐트 값 거부, 모델·런타임·백엔드·IrModel별 캐시 폴더 분리, 부분 보고서와 `progress.log` 저장을 확인합니다.
 * `ClassifierVerdictTest`: 분류 모드의 판정을 고정합니다. 1위가 바뀌면 코사인이 높아도 `TOP1_FLIP`, 동점은 뒤집힘으로 보지 않고, 합이 0.98로 줄어든 fp16 확률은 다시 softmax하지 않고 정규화합니다(Fold4에서 실제로 본 경우).
 * `VerdictTest`: 상태마다 어떤 출력에서 그 판정이 나오는지 고정합니다. 예를 들어 CPU도 0이면 `SILENT_ZERO`가 아니고, NPU 출력이 CPU와 반올림 수준까지 같을 때만 `CPU_FALLBACK_SUSPECTED`, GPU는 같아도 폴백으로 보지 않습니다.
 * `ReportTest`: NaN이 JSON에서 `null`이 되는지, 따옴표·줄바꿈·제어 문자가 이스케이프되는지, 오류 메시지의 `|`나 줄바꿈이 Markdown 표를 깨지 않는지 확인합니다.
@@ -115,14 +125,15 @@ adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
   --es model_path /data/local/tmp/gemma-4-E2B-it.litertlm --es kind llm --ez auto_run true
 ```
 
-* **단계:** CPU → GPU(기본 활성화 타입) → GPU(FP32 활성화, `EngineConfig.activationDataType`) → NPU. 백엔드마다 엔진을 새로 만들고, 프롬프트마다 새 대화를 엽니다.
-* **내장 프롬프트 4개와 답 검사:** 하늘이 파란 이유(→ "scatter" 언급), 한국의 수도(→ "서울" 포함), 10보다 큰 소수 3개(→ 처음 세 수가 모두 10보다 큰 소수), 배터리가 떨어지는 폰 한 문장(→ battery·charge·power 언급). CPU는 맞혔는데 다른 백엔드가 틀리면 `WRONG_ANSWER`입니다. `--es text`로 프롬프트를 주면 검사 없이 출력과 속도만 비교합니다.
-* **속도:** LiteRT-LM 벤치마크 정보(`ExperimentalFlags.enableBenchmark`)의 첫 토큰까지 시간(TTFT), prefill·decode tok/s를 프롬프트별 중앙값으로 냅니다. `ms/token` 열은 decode 기준입니다. Init에는 LiteRT-LM의 컴파일 캐시가 반영돼 첫 실행이 더 깁니다(Fold4 GPU 11.3 s → 다음 실행 3.5 s).
+* **단계:** CPU → GPU(기본 활성화 타입) → GPU(FP32 활성화, `EngineConfig.activationDataType`) → NPU. 백엔드마다 엔진을 새로 만들고, 프롬프트마다 새 대화를 엽니다. 컴파일 캐시는 런타임 버전·모델 SHA-256·백엔드(·IrModel 설정)별 폴더를 씁니다.
+* **멈춤 감시:** 모델 호출은 별도 스레드에서 돌고, 단계(엔진 생성, 대화 생성, 첫 토큰, 생성, 닫기)마다 제한 시간이 있습니다. 넘기면 `TIMED_OUT`으로 기록하고 끝난 프롬프트를 남긴 뒤, 남은 백엔드는 `SKIPPED`로 둡니다. 멈춘 네이티브 호출은 중단할 수 없으므로 다음 실행 전에 앱을 강제 종료해야 합니다(`adb shell am force-stop io.github.kakasolg.truthprobe`). 감시는 LLM 모드에만 있습니다.
+* **내장 프롬프트 4개와 답 검사:** 하늘이 파란 이유(→ "scatter" 언급), 한국의 수도(→ "서울" 포함), 10보다 큰 소수 3개(→ 수가 정확히 세 개이고, 서로 다르며, 모두 10보다 큰 소수), 배터리가 떨어지는 폰 한 문장(→ battery·charge·power 언급). CPU는 맞혔는데 다른 백엔드가 틀리면 `WRONG_ANSWER`, CPU도 같이 틀리면 `WRONG_LIKE_CPU`입니다. 답 검사는 생각 채널 같은 다른 채널을 뺀 답 본문만 봅니다. `--es text`로 프롬프트를 주면 검사 없이 출력과 속도만 비교합니다.
+* **속도:** LiteRT-LM 벤치마크 정보(`ExperimentalFlags.enableBenchmark`)의 첫 토큰까지 시간(TTFT), prefill·decode tok/s를 프롬프트별 중앙값으로 냅니다. `ms/token` 열은 decode 속도 중앙값의 역수입니다. CPU 대비 5% 안쪽의 차이는 느림으로 치지 않고, 속도 값이 없으면 `SPEED_UNKNOWN`입니다. 콜백 수로 속도를 추정하지 않으며, 첫 콜백과 완료까지의 벽시계 시간은 `outputs_<backend>.txt`에 따로 남깁니다. Init에는 LiteRT-LM의 컴파일 캐시가 반영돼 첫 실행이 더 깁니다(Fold4 GPU 11.3 s → 다음 실행 3.5 s).
 * **텍스트 비교는 참고용:** CPU와 같은 앞부분 조각 수(*Same chunks*)와 공통 접두 비율(*Text match*)도 보여 주지만 판정에는 쓰지 않습니다. 아래 결과처럼 FP32 활성화에서도 4~7번째 조각에서 표현이 갈라지는 것이 정상이었기 때문입니다. 처음에는 "앞 16조각이 CPU와 같아야 한다"는 기준을 두었다가, 실측에서 맞는 답까지 실패로 잡혀 답 검사로 바꿨습니다.
 * 각 백엔드의 프롬프트·답·조각 경계·속도는 `outputs_<backend>.txt`로 저장됩니다.
 * 실행 중에는 화면을 켜 둡니다. 화면이 잠긴 Pixel에서는 실행이 10분 넘게 진행되지 않았습니다.
 
-**기기 확인 (2026-11-28, `gemma-4-E2B-it.litertlm` 2.6 GB, 프롬프트 4개):**
+**기기 확인 (2026-11-28, LiteRT-LM `0.18.0`, `gemma-4-E2B-it.litertlm` 2.6 GB, 프롬프트 4개):** 아래 표는 이전 판정 규칙으로 잰 것입니다(지금 빌드는 `0.20.0`이고, 다시 재지 않았습니다. 지금 규칙이면 1.00x·0.95x 행은 속도 때문에 느림으로 표시하지 않습니다).
 
 | 백엔드 | Pixel 10 Pro XL | Galaxy Z Fold4 |
 | :--- | :--- | :--- |
@@ -161,12 +172,16 @@ adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
 | `COSINE_DRIFT` | CPU 대비 Cosine `< 0.99`, 또는 출력 크기가 CPU와 다름 |
 | `REFERENCE_MISMATCH` | 참조 `.npz` 대비 Cosine `< 0.99`, 분류 모드에서는 참조 점수와 1위가 다름 (CPU 포함) |
 | `WRONG_ANSWER` | LLM 모드: 내장 프롬프트의 답 검사가 CPU는 통과했는데 이 백엔드는 실패 |
-| `DEGENERATE_OUTPUT` | LLM 모드: 빈 출력, 같은 조각 8번 이상 반복, 깨진 문자(U+FFFD) |
+| `DEGENERATE_OUTPUT` | LLM 모드: 빈 출력, 같은 조각 8번 이상 반복, 연속 24조각이 6종류 이하(번갈아 반복), 깨진 문자(U+FFFD) |
+| `WRONG_LIKE_CPU` | LLM 모드: 답 검사가 CPU와 이 백엔드에서 같이 실패 (백엔드 탓은 아니지만 통과도 아님) |
+| `SPEED_UNKNOWN` | LLM 모드: 답은 괜찮지만 decode 속도 값이 없어 비교하지 못함 |
 | `TOP1_FLIP` | 분류 모드: 어느 샘플에서든 1위 클래스가 CPU와 다름 (동점은 제외) |
 | `CPU_FALLBACK_SUSPECTED` | NPU 요청이 끝났지만 출력이 CPU와 원소별 `1e-6` 이내로 같음. LiteRT API는 실제 실행 하드웨어를 알려 주지 않으므로 Logcat으로 확인하세요 |
 | `SLOWER_THAN_CPU` / `PASS` | 정밀도는 정상이고 CPU보다 느림 / 빠름 |
 | `INIT_FAILED` | 백엔드를 만드는 중 예외 (Note에 예외 클래스와 메시지) |
 | `RUN_FAILED` | 백엔드는 만들어졌지만 모델 실행 중 예외 |
+| `TIMED_OUT` | LLM 모드: 어느 단계가 제한 시간 안에 끝나지 않음 |
+| `SKIPPED` | 앞 백엔드가 멈춰서 이 프로세스에서는 돌리지 않음 |
 
 * 합성 입력: 정수 입력은 `[1, 500)` 토큰 ID로 채우고, 이름에 `mask`가 들어간 입력은 모두 `1`로 채웁니다. 변환기가 이름을 `serving_default_args_N`으로 바꾼 모델에서는 mask를 알아보지 못하니 실제 입력 `.npz`를 쓰세요.
 * `PSS Δ`는 한 프로세스에서 단계를 차례로 돌며 잰 값입니다. 앞 단계가 메모리를 늦게 반납하면 음수가 나올 수 있어(Note에 표시) 단계 사이 메모리 비교용으로는 참고만 하세요.
@@ -199,7 +214,7 @@ adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
 | Tensor G5용 파일 + 기준선 CPU용 파일 · Pixel 10 Pro XL | `BASE` 57.7 ms (CPU용 파일) | `INIT_FAILED` | **`PASS` 19.6 ms, Cos 0.9996, 2.95x** |
 
 * **GPU는 정상:** EmbeddingGemma 300M `.tflite`와 달리, 이 `.litertlm` 모델은 PowerVR·Adreno 모두 GPU 출력이 CPU와 맞았습니다(Cos 0.9975~0.9979). Pixel에서는 CPU보다 느렸고, Fold4에서는 거의 같았습니다.
-* **NPU는 전용 파일에서만 돕니다:** CPU용 파일로 NPU를 요청하면 조용히 폴백하지 않고 예외가 납니다. Tensor G5용 파일은 반대로 NPU에서만 돌아서, 같은 파일로는 CPU 기준선이 없어 `NO_BASELINE`이 됩니다.
+* **NPU는 전용 파일에서만 돕니다:** CPU용 파일로 NPU를 요청하면 조용히 폴백하지 않고 예외가 납니다. Tensor G5용 파일은 반대로 NPU에서만 돌아서, 같은 파일로는 CPU 기준선이 없어 `NO_BASELINE`이 됩니다. (위 표와 이 설명은 LiteRT-LM `0.18.0` 기준입니다. `0.20.0`으로 Pixel 10 Pro XL에서 CPU용 파일을 한 번 다시 돌리자 NPU 단계가 예외 대신 CPU와 같은 출력을 내 `CPU_FALLBACK_SUSPECTED`가 됐습니다.)
 * **기준선 모델로 해결:** `--es baseline_model`(화면의 *CPU baseline model*)에 CPU용 파일을 주면 CPU 단계만 그 파일로 돌리고, GPU·NPU는 G5 파일로 돌려 자동 비교합니다. 그러면 G5 파일의 NPU 벡터가 CPU용 파일의 CPU 벡터와 **Cos 0.9996**(최대 원소 차이 0.0037, 저장된 `outputs_*.npz`로 따로 계산해도 같음)으로 `PASS`가 됩니다. 비트 단위로 같지 않으니 CPU 폴백이 아니라 다른 연산 경로(NPU로 추정)에서 나온 값이고, CPU보다 약 3배 빨랐습니다(20.8 ms vs 62.6 ms). 실제 실행 하드웨어는 API로 확인되지 않습니다.
 * **로그:** G5 파일의 NPU 단계에서 `libedgetpu_client: Compile failed, error code 16, message: Current application should not be allowed to access EdgeTPU.`가 남았지만 텍스트 임베딩은 끝까지 나왔습니다. 모델의 어느 부분 컴파일이 실패한 것인지는 확인하지 못했습니다.
 * 지연시간은 문장 한 개, 5회 중앙값입니다. 실제 문장 여러 개로 잰 값이 아닙니다.

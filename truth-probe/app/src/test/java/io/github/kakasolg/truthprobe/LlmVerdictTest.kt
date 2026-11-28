@@ -145,7 +145,11 @@ class LlmVerdictTest {
         val gpuWrong = gpu.toMutableList().apply { this[2] = run("11, 15, 17", 2, 25.0) }
         assertEquals(ProbeStatus.WRONG_ANSWER, judge(Stage.CPU, cpuWrong, null).status)
         assertTrue(judge(Stage.CPU, cpuWrong, null).note.contains("CPU too"))
-        assertEquals(ProbeStatus.PASS, judge(Stage.GPU_DEFAULT, gpuWrong, cpuWrong).status)
+        // Not the backend's fault, but a wrong answer is not a pass either.
+        val r = judge(Stage.GPU_DEFAULT, gpuWrong, cpuWrong)
+        assertEquals(ProbeStatus.WRONG_LIKE_CPU, r.status)
+        assertTrue(r.note.contains("wrong answer on prompt 3, as on CPU"))
+        assertEquals(0.75, r.answersOk!!, 0.0)
     }
 
     @Test
@@ -180,5 +184,79 @@ class LlmVerdictTest {
     fun medianOverPrompts() {
         val runs = listOf(run(cpuSky, decodeTps = 10.0), run(cpuSky, decodeTps = 30.0), run(cpuSky, decodeTps = 20.0))
         assertEquals(20.0, judge(Stage.CPU, runs, null).decodeTps!!, 0.0)
+    }
+
+    @Test
+    fun primeListMustBeExactlyThreeDifferentPrimes() {
+        val check = prompts[2].check!!
+        assertFalse(check("11, 11, 13, 17"))
+        assertFalse(check("11, 13, 17, 4"))
+        assertFalse(check("11, 13, 17, 19"))
+        assertFalse(check("11, 11, 13"))
+        assertTrue(check("11, 13, and 17."))
+    }
+
+    @Test
+    fun aReplyWithoutAnswerContentFailsEvenIfAnotherChannelHasTheWords() {
+        val channelOnly = run("11, 13, 17", 2).copy(answerText = "")
+        assertEquals(false, channelOnly.answerOk)
+    }
+
+    @Test
+    fun missingDecodeSpeedIsNotAPass() {
+        val unmeasured = gpu.map { it.copy(decodeTps = Double.NaN, decodeTokens = null) }
+        val r = judge(Stage.GPU_DEFAULT, unmeasured, cpu)
+        assertEquals(ProbeStatus.SPEED_UNKNOWN, r.status)
+        assertNull(r.speedVsCpu)
+        assertTrue(r.note.contains("decode speed from 0 of 4 prompts"))
+        // The same when it is CPU that has no speed.
+        val noBaseSpeed = cpu.map { it.copy(decodeTps = Double.NaN) }
+        assertEquals(ProbeStatus.SPEED_UNKNOWN, judge(Stage.GPU_DEFAULT, gpu, noBaseSpeed).status)
+        assertEquals(ProbeStatus.BASE, judge(Stage.CPU, noBaseSpeed, null).status)
+        // One missing value is reported, and the others still give a speed.
+        val one = gpu.toMutableList().apply { this[0] = this[0].copy(decodeTps = Double.NaN) }
+        val partly = judge(Stage.GPU_DEFAULT, one, cpu)
+        assertEquals(ProbeStatus.PASS, partly.status)
+        assertTrue(partly.note.contains("decode speed from 3 of 4 prompts"))
+    }
+
+    @Test
+    fun aNearTieIsNotSlower() {
+        fun at(tps: Double) = judge(Stage.GPU_DEFAULT, gpu.map { it.copy(decodeTps = tps) }, cpu)
+        // CPU decodes at 10 tok/s.
+        assertEquals(ProbeStatus.PASS, at(9.96).status)
+        assertTrue(at(9.96).note.contains("within 5% of CPU"))
+        assertEquals(ProbeStatus.PASS, at(9.5).status)
+        assertEquals(ProbeStatus.SLOWER_THAN_CPU, at(9.4).status)
+        assertFalse(at(25.0).note.contains("within 5%"))
+    }
+
+    @Test
+    fun customPromptSaysItWasNotChecked() {
+        val r = Verdict.LlmRun("hi", listOf("hello"), 1.0, 1.0, 10.0, 1)
+        assertTrue(judge(Stage.CPU, listOf(r), null).note.contains("answers not checked"))
+    }
+
+    /** Prompt 2 of a Pixel 10 Pro XL run of the -gpu bundle (LiteRT-LM 0.19.1): no piece repeats 8 times in a row. */
+    private val pixelAlternating = (
+        "Ин|什么是|チャン|Aula|वुड|একটি|Ин|什么是|チャン|Aula|मैन|Arrows|Aula|Aula|मैन|Arrows|Ин|Roh|Aula|मैन|Arrows|Ин|Aula|मैन|Arrows|" +
+            "Aula|मैन|Arrows|Aula|मैन|Aula|मैन|Arrows|Aula|Aula|मैन|Aula|Aula|Aula|वुड|Aula|मैन|Aula|Aula|मैन|Aula|Aula|वुड|Ин|什么是|" +
+            "Aula|Aula|Aula|Aula|Aula|मैन|Arrows|Aula|मैन|Arrows|Aula|Aula|मैन|Arrows"
+        ).split("|")
+
+    @Test
+    fun alternatingLoopIsDegenerate() {
+        val reason = Verdict.degenerateReason(run("x", chunks = pixelAlternating))!!
+        assertTrue(reason, reason.contains("different pieces across 24"))
+        val twoPieces = List(15) { listOf(" the", " and") }.flatten()
+        assertTrue(Verdict.degenerateReason(run("x", chunks = twoPieces)) != null)
+    }
+
+    @Test
+    fun ordinaryLongOutputsAreNotLoops() {
+        assertNull(Verdict.degenerateReason(run(cpuSky + " " + gpuSky)))
+        // A number list reuses digits and separators heavily and is still fine.
+        val numbers = (11..40).joinToString(", ").map { it.toString() }
+        assertNull(Verdict.degenerateReason(run("x", chunks = numbers)))
     }
 }

@@ -26,11 +26,18 @@ object Report {
         appendLine("- **Runtime:** LiteRT `${env.litert}`, LiteRT-LM `${env.litertLm}`")
         appendLine("- **Inputs:** ${pf.inputSource}" + (pf.referenceSource?.let { " · **Reference:** $it" } ?: ""))
         val settingsLine = when {
-            pf.kind == ProbeKind.LLM -> "${pf.kind.label} mode, ${r.config.warmupRuns} warm-up, greedy (max $LLM_MAX_OUTPUT_TOKENS tokens)"
+            pf.kind == ProbeKind.LLM -> r.config.run {
+                "${pf.kind.label} mode, $warmupRuns warm-up, greedy (max $LLM_MAX_OUTPUT_TOKENS tokens), " +
+                    "gpuUseIrModel ${gpuIrModel ?: "default"}, benchmark ${if (benchmark) "on" else "off"}, " +
+                    "compile cache ${if (freshCache) "cleared first" else "reused if present"}, " +
+                    "limits $initTimeoutS/$firstTokenTimeoutS/$generationTimeoutS s (init/first token/rest)"
+            }
             pf.isLiteRtLm -> "${pf.kind.label} mode, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs"
             else -> "${pf.kind.label} mode, CPU ${r.config.threads} threads, ${r.config.warmupRuns} warm-up, p50 of ${r.config.measureRuns} runs"
         }
         appendLine("- **Settings:** $settingsLine")
+        r.partial?.let { appendLine("- **Partial report:** written during the run; $it") }
+        r.stalledStage?.let { appendLine("- **Stalled:** $it") }
         appendLine()
         val cols = columns(pf, r.results)
         appendLine("| " + cols.joinToString(" | ") { it.header } + " |")
@@ -92,7 +99,12 @@ object Report {
         append("\"signature\":${pf.spec?.signatureKey?.let { str(it) } ?: "null"},")
         append("\"inputs\":${str(pf.inputSource)},\"reference\":${pf.referenceSource?.let { str(it) } ?: "null"},")
         append("\"samples\":${pf.sampleCount},\"kind\":\"${pf.kind}\",")
-        append("\"settings\":{\"threads\":${r.config.threads},\"warmupRuns\":${r.config.warmupRuns},\"measureRuns\":${r.config.measureRuns}},")
+        r.config.run {
+            append("\"settings\":{\"threads\":$threads,\"warmupRuns\":$warmupRuns,\"measureRuns\":$measureRuns,")
+            append("\"gpuIrModel\":$gpuIrModel,\"benchmark\":$benchmark,\"freshCache\":$freshCache,")
+            append("\"initTimeoutS\":$initTimeoutS,\"firstTokenTimeoutS\":$firstTokenTimeoutS,\"generationTimeoutS\":$generationTimeoutS},")
+        }
+        append("\"partial\":${r.partial?.let { str(it) } ?: "null"},\"stalledStage\":${r.stalledStage?.let { str(it) } ?: "null"},")
         append("\"warnings\":[${pf.warnings.joinToString(",") { str(it) }}],")
         append("\"notes\":[${pf.notes.joinToString(",") { str(it) }}],")
         append("\"results\":[")
@@ -110,22 +122,29 @@ object Report {
         append("]}")
     }
 
-    /**
-     * Saves report.md, report.json and one outputs_<backend>.npz per backend under
-     * `<external files>/runs/<timestamp>/`, readable with `adb pull` and no permission.
-     */
-    fun save(baseDir: File, r: TruthProbeReport): File {
+    /** A new run folder, `<external files>/runs/<timestamp>/`, readable with `adb pull` and no permission. */
+    fun newRunDir(baseDir: File): File {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val dir = File(baseDir, "runs/$stamp").apply { mkdirs() }
-        File(dir, "report.md").writeText(markdown(r))
-        File(dir, "report.json").writeText(json(r))
+        return File(baseDir, "runs/$stamp").apply { mkdirs() }
+    }
+
+    /** Writes report.md, report.json and one outputs file per backend into [dir], replacing earlier partial ones. */
+    fun write(dir: File, r: TruthProbeReport, env: RunEnv = RunEnv.current()) {
+        writeAtomically(File(dir, "report.md"), markdown(r, env))
+        writeAtomically(File(dir, "report.json"), json(r, env))
         for ((backend, runs) in r.texts) {
-            File(dir, "outputs_${slug(backend)}.txt").writeText(llmText(runs))
+            writeAtomically(File(dir, "outputs_${slug(backend)}.txt"), llmText(runs))
         }
         for ((backend, arrays) in r.outputs) {
             File(dir, "outputs_${slug(backend)}.npz").outputStream().use { Npz.writeFloat32(it, arrays) }
         }
-        return dir
+    }
+
+    /** A process killed mid-write leaves the previous file, not half of the new one. */
+    fun writeAtomically(file: File, text: String) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(file)) error("could not replace ${file.name}")
     }
 
     /** Prompts and greedy answers of one backend, with the chunk boundaries kept visible as '|'. */
@@ -136,7 +155,8 @@ object Report {
             appendLine()
             r.answerOk?.let { appendLine("answer check: ${if (it) "pass" else "FAIL"}") }
             appendLine("chunks (${r.chunks.size}): " + r.chunks.joinToString("|"))
-            appendLine("ttft ${fmt(r.ttftMs)} ms, prefill ${fmt(r.prefillTps)} tok/s, decode ${fmt(r.decodeTps)} tok/s, ${r.decodeTokens} tokens")
+            appendLine("ttft ${fmt(r.ttftMs)} ms, prefill ${fmt(r.prefillTps)} tok/s, decode ${fmt(r.decodeTps)} tok/s, ${r.decodeTokens ?: "-"} tokens")
+            appendLine("wall clock: first callback ${fmt(r.firstCallbackMs)} ms, done ${fmt(r.totalMs)} ms")
             appendLine()
         }
     }

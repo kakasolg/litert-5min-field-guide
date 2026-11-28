@@ -158,9 +158,11 @@ fun ProbeScreen(c: ProbeController) {
             c.report?.let { r -> item { SummaryBanner(r) } }
             if (c.rows.isNotEmpty()) {
                 val maxP50 = c.rows.mapNotNull { it.result?.p50LatencyMs?.takeIf { v -> v.isFinite() } }.maxOrNull() ?: 0.0
+                // Finished results keep their own layout even when a later setting change clears the preflight.
+                val shown = c.report?.preflight ?: c.preflight
                 itemsIndexed(c.rows, key = { i, _ -> i }) { _, row ->
-                    StageCard(row, maxP50, hasReference = c.preflight?.referenceSource != null,
-                        kind = c.preflight?.kind ?: ProbeKind.EMBEDDING)
+                    StageCard(row, maxP50, hasReference = shown?.referenceSource != null,
+                        kind = shown?.kind ?: ProbeKind.EMBEDDING)
                 }
             }
             c.report?.let { r -> item { ExportCard(ctx, r, c.savedDir) } }
@@ -445,6 +447,8 @@ private fun SummaryBanner(r: TruthProbeReport) {
     val (sev, title) = when {
         bad.isNotEmpty() -> Severity.BAD to "${bad.size} of ${r.results.size} backends returned wrong output without an error"
         failed.isNotEmpty() -> Severity.FAIL to "${failed.size} backend${if (failed.size > 1) "s" else ""} failed to run"
+        warn.any { it.status == ProbeStatus.SKIPPED || it.status == ProbeStatus.WRONG_LIKE_CPU } ->
+            Severity.WARN to "${warn.size} backend${if (warn.size > 1) "s" else ""} with caveats: see the cards"
         warn.isNotEmpty() -> Severity.WARN to "Outputs are correct, with ${warn.size} caveat${if (warn.size > 1) "s" else ""}"
         else -> Severity.OK to "All backends agree"
     }

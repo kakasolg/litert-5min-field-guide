@@ -27,6 +27,10 @@ class ProbeController(private val context: Context, private val scope: Coroutine
     companion object {
         const val TAG = "TruthProbe"
         const val DEFAULT_MODEL_PATH = "/data/local/tmp/model.tflite"
+
+        /** Set once a backend stalls: its native call is still running, so this process must not start another run. */
+        @Volatile
+        private var stalledInThisProcess: String? = null
     }
 
     val device: String = "${Build.MANUFACTURER} ${Build.MODEL} (${Build.HARDWARE})"
@@ -55,6 +59,9 @@ class ProbeController(private val context: Context, private val scope: Coroutine
     var threads by mutableStateOf(4)
     var measureRuns by mutableStateOf(5)
     var stages by mutableStateOf(Stage.entries.toSet())
+
+    /** Retest options, set through adb extras only; [ProbeConfig] documents them. */
+    var options = ProbeConfig()
 
     var busyMessage by mutableStateOf<String?>(null)
         private set
@@ -85,6 +92,12 @@ class ProbeController(private val context: Context, private val scope: Coroutine
         error = null
     }
 
+    /** Shows why a request was not carried out, for example a misspelled adb extra. */
+    fun reject(message: String) {
+        error = message
+        Log.e(TAG, message)
+    }
+
     fun toggleStage(stage: Stage) {
         if (stage == Stage.CPU) return
         stages = if (stage in stages) stages - stage else stages + stage
@@ -94,7 +107,7 @@ class ProbeController(private val context: Context, private val scope: Coroutine
     private fun runner() = TruthProbeRunner(
         cacheDir = context.cacheDir,
         nativeLibraryDir = context.applicationInfo.nativeLibraryDir,
-        config = ProbeConfig(
+        config = options.copy(
             threads = threads, measureRuns = measureRuns, stages = stages,
             text = probeText.ifBlank { DEFAULT_PROBE_TEXT },
             kind = kind,
@@ -155,12 +168,17 @@ class ProbeController(private val context: Context, private val scope: Coroutine
 
     fun run() {
         if (busy) return
+        stalledInThisProcess?.let {
+            reject("$it stalled in an earlier run and may still hold the GPU. Force-stop the app, then run again.")
+            return
+        }
         job = scope.launch {
             running = true
             error = null
             report = null
             savedDir = null
             rows.clear()
+            var journal: RunJournal? = null
             try {
                 val runner = runner()
                 busyMessage = "Checking model…"
@@ -175,9 +193,15 @@ class ProbeController(private val context: Context, private val scope: Coroutine
                     return@launch
                 }
                 rows.addAll(pf.stageNames.map { StageRow(it) })
+                // The run folder exists before the first backend, so a stall or crash leaves evidence in it.
+                val dir = withContext(Dispatchers.IO) {
+                    runCatching { Report.newRunDir(context.getExternalFilesDir(null) ?: context.filesDir) }.getOrNull()
+                }
+                journal = dir?.let(::RunJournal)
+                dir?.let { Log.i(TAG, "RUN DIR: ${it.absolutePath}") }
                 val r = runner.run(
                     File(modelPath.trim()), fileOrNull(inputsPath), fileOrNull(referencePath), device,
-                    fileOrNull(baselinePath),
+                    fileOrNull(baselinePath), journal,
                 ) { event ->
                     withContext(Dispatchers.Main) {
                         when (event) {
@@ -187,18 +211,22 @@ class ProbeController(private val context: Context, private val scope: Coroutine
                     }
                 }
                 report = r
+                r.stalledStage?.let {
+                    stalledInThisProcess = it
+                    error = "$it stalled. The report is saved; force-stop the app before running again."
+                }
                 val md = Report.markdown(r)
                 val json = Report.json(r)
-                val dir = withContext(Dispatchers.IO) {
-                    runCatching { Report.save(context.getExternalFilesDir(null) ?: context.filesDir, r) }.getOrNull()
-                }
-                savedDir = dir?.absolutePath
+                val saved = dir != null && withContext(Dispatchers.IO) { runCatching { Report.write(dir, r) }.isSuccess }
+                journal?.log(if (saved) "run complete" else "final report could not be written")
+                savedDir = dir?.takeIf { saved }?.absolutePath
                 // Markdown, JSON and the saved folder also go to Logcat for adb / CI parsing.
                 Log.i(TAG, "\n$md")
                 Log.i(TAG, "JSON: $json")
-                dir?.let { Log.i(TAG, "SAVED: ${it.absolutePath}") }
+                savedDir?.let { Log.i(TAG, "SAVED: $it") }
             } catch (t: Throwable) {
                 error = "Probe aborted: ${t::class.java.simpleName}: ${t.message}"
+                journal?.log(error!!)
                 Log.e(TAG, error!!, t)
             } finally {
                 busyMessage = null

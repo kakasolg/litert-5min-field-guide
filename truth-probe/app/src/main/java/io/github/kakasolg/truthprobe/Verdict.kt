@@ -269,8 +269,9 @@ object Verdict {
             val cleaned = t
                 .replace(Regex("(?i)(?:(?:greater|larger|bigger|more)\\s+than|above|over|>)\\s*10\\b"), "")
                 .replace(Regex("(?m)^\\s*\\d+[.)]\\s+"), "")
-            val n = Regex("\\d+").findAll(cleaned).map { it.value.toLongOrNull() }.toList().distinct()
-            n.size >= 3 && n.take(3).all { it != null && it > 10 && isPrime(it) }
+            val n = Regex("\\d+").findAll(cleaned).map { it.value.toLongOrNull() }.toList()
+            // Exactly three different numbers, as asked: a repeat or an extra number is not a correct list.
+            n.size == 3 && n.distinct().size == 3 && n.all { it != null && it > 10 && isPrime(it) }
         },
         LlmPrompt("Write one sentence about a phone that is running out of battery.", "mentions battery or charge") {
             Regex("batter|charg|power", RegexOption.IGNORE_CASE).containsMatchIn(it)
@@ -287,10 +288,17 @@ object Verdict {
         val ttftMs: Double,
         val prefillTps: Double,
         val decodeTps: Double,
-        val decodeTokens: Int,
+        /** null without benchmark info. */
+        val decodeTokens: Int?,
         val check: ((String) -> Boolean)? = null,
-        /** Optional content-only response without thinking/other channels; used by [answerOk] when non-null. */
+        /**
+         * The response contents without thinking or other channels; [answerOk] checks only this when it is set,
+         * so a reply that never produced an answer fails.
+         */
         val answerText: String? = null,
+        /** Wall-clock time from sending the prompt to the first stream callback, and to the end of the reply. */
+        val firstCallbackMs: Double = Double.NaN,
+        val totalMs: Double = Double.NaN,
     ) {
         val text: String get() = chunks.joinToString("")
         /** null for a prompt without a check (a custom prompt). */
@@ -300,7 +308,14 @@ object Verdict {
     /** The same chunk this many times in a row is treated as a stuck loop. */
     const val MAX_REPEAT_RUN = 8
 
-    /** Empty, stuck repeating, or containing U+FFFD (bytes that did not decode as text). */
+    /** A stretch of this many chunks with only [LOOP_MAX_DISTINCT] different ones is a loop that alternates. */
+    const val LOOP_WINDOW = 24
+    const val LOOP_MAX_DISTINCT = 6
+
+    /** LLM decode speed within this share of CPU's counts as a tie, not as slower. */
+    const val SPEED_TIE = 0.05
+
+    /** Empty, stuck repeating or cycling through a few pieces, or containing U+FFFD (bytes that did not decode as text). */
     fun degenerateReason(run: LlmRun): String? {
         val t = run.text
         if (t.isBlank()) return "empty output"
@@ -313,6 +328,10 @@ object Verdict {
             longest = maxOf(longest, current)
         }
         if (longest >= MAX_REPEAT_RUN) return "the same piece repeated $longest times"
+        for (start in 0..pieces.size - LOOP_WINDOW) {
+            val distinct = pieces.subList(start, start + LOOP_WINDOW).toSet().size
+            if (distinct <= LOOP_MAX_DISTINCT) return "only $distinct different pieces across $LOOP_WINDOW in a row"
+        }
         return null
     }
 
@@ -354,6 +373,7 @@ object Verdict {
         val wrong = runs.indices.filter { i ->
             runs[i].answerOk == false && (isBase || baseline == null || baseline[i].answerOk != false)
         }
+        val wrongLikeCpu = runs.indices.filter { i -> runs[i].answerOk == false && i !in wrong }
         var sameChunks: Int? = null
         var textMatch: Double? = null
         var differs = 0
@@ -367,19 +387,27 @@ object Verdict {
             median(b.map { it.decodeTps }.toDoubleArray()).let { if (it > 0) 1000.0 / it else null }
         }
 
+        val speed = if (!isBase && baseMsPerToken != null && msPerToken > 0) baseMsPerToken / msPerToken else null
         val status = when {
             degenerate.isNotEmpty() -> ProbeStatus.DEGENERATE_OUTPUT
             wrong.isNotEmpty() -> ProbeStatus.WRONG_ANSWER
             isBase -> ProbeStatus.BASE
             baseline == null -> ProbeStatus.NO_BASELINE
-            baseMsPerToken != null && msPerToken > baseMsPerToken -> ProbeStatus.SLOWER_THAN_CPU
+            wrongLikeCpu.isNotEmpty() -> ProbeStatus.WRONG_LIKE_CPU
+            speed == null -> ProbeStatus.SPEED_UNKNOWN
+            speed < 1 - SPEED_TIE -> ProbeStatus.SLOWER_THAN_CPU
             else -> ProbeStatus.PASS
         }
-        val speed = if (!isBase && baseMsPerToken != null && msPerToken > 0) baseMsPerToken / msPerToken else null
+        val withSpeed = runs.count { it.decodeTps.isFinite() }
         val notes = listOf(
             degenerate.joinToString("; "),
             if (wrong.isNotEmpty()) "wrong answer on prompt " + wrong.joinToString(", ") { "${it + 1}" } +
                 (if (isBase) " (CPU too: the model, not a backend)" else "") else "",
+            if (wrongLikeCpu.isNotEmpty()) "wrong answer on prompt " + wrongLikeCpu.joinToString(", ") { "${it + 1}" } +
+                ", as on CPU" else "",
+            if (checked.isEmpty()) "answers not checked (custom prompt)" else "",
+            if (withSpeed < runs.size) "decode speed from $withSpeed of ${runs.size} prompts" else "",
+            if (status == ProbeStatus.PASS && speed != null && abs(speed - 1) <= SPEED_TIE) "decode speed within 5% of CPU" else "",
             if (differs > 0) "worded differently from CPU on $differs of ${runs.size} prompts (normal for greedy decoding across backends)" else "",
             if (stage == Stage.NPU && differs == 0 && baseline != null) "text identical to CPU; that alone does not show which device ran" else "",
             if (pssDeltaMb < 0.0) "PSS Δ<0: earlier stage released memory late" else "",
