@@ -133,7 +133,7 @@ adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
 * 각 백엔드의 프롬프트·답·조각 경계·속도는 `outputs_<backend>.txt`로 저장됩니다.
 * 실행 중에는 화면을 켜 둡니다. 화면이 잠긴 Pixel에서는 실행이 10분 넘게 진행되지 않았습니다.
 
-**기기 확인 (2026-11-28, LiteRT-LM `0.18.0`, `gemma-4-E2B-it.litertlm` 2.6 GB, 프롬프트 4개):** 아래 표는 이전 판정 규칙으로 잰 것입니다(지금 빌드는 `0.20.0`이고, 다시 재지 않았습니다. 지금 규칙이면 1.00x·0.95x 행은 속도 때문에 느림으로 표시하지 않습니다).
+**기기 확인 (2026-11-28, LiteRT-LM `0.18.0`, `gemma-4-E2B-it.litertlm` 2.6 GB, 프롬프트 4개):** 아래 표는 이전 판정 규칙으로 잰 것입니다(지금 빌드는 `0.20.0`이고, 이 표는 다시 재지 않았습니다. 지금 규칙이면 1.00x·0.95x 행은 속도 때문에 느림으로 표시하지 않습니다).
 
 | 백엔드 | Pixel 10 Pro XL | Galaxy Z Fold4 |
 | :--- | :--- | :--- |
@@ -142,10 +142,52 @@ adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
 | GPU (FP32 활성화) | `SLOWER_THAN_CPU` · 답 4/4 · prefill 123 · decode 13.9 (0.59x) | `SLOWER_THAN_CPU` · 답 4/4 · prefill 174 · decode 24.6 (0.95x) |
 | NPU (Explicit) | `SLOWER_THAN_CPU` · 답 4/4 · CPU와 같은 텍스트 · decode 17.4 (0.73x) | `SLOWER_THAN_CPU` · 답 4/4 · CPU와 같은 텍스트 · decode 12.9 (0.50x) |
 
-* **Pixel GPU의 조용한 오답:** 기본 활성화 GPU가 "10보다 큰 소수 3개"에 `11, 1 lottery, 13`이라고 답했고, 다시 돌려도 `11, 1 lottery, 1 lottery`로 틀렸습니다. 예외는 없었고 나머지 세 답은 정상이었습니다. 같은 GPU에서 FP32 활성화로 바꾸면 `11, 13, 17`로 맞았습니다. EmbeddingGemma `.tflite`의 FP16 0벡터와 같은 패턴(기본 정밀도에서만 조용히 틀림)이 LLM에서도 나타난 것입니다. 원인 연산은 확인하지 않았습니다.
+* **Pixel GPU의 조용한 오답:** 기본 활성화 GPU가 "10보다 큰 소수 3개"에 `11, 1 lottery, 13`이라고 답했고, 다시 돌려도 `11, 1 lottery, 1 lottery`로 틀렸습니다. 예외는 없었고 나머지 세 답은 정상이었습니다. 같은 GPU에서 FP32 활성화로 바꾸면 `11, 13, 17`로 맞았습니다. EmbeddingGemma `.tflite`의 FP16 0벡터와 같은 패턴(기본 정밀도에서만 조용히 틀림)이 LLM에서도 나타난 것입니다. 원인 연산은 확인하지 않았습니다. `0.19.1`과 `0.20.0`으로 같은 파일을 다시 돌렸을 때는 Pixel GPU 기본 활성화도 4/4였습니다. GPU 전용 파일의 결과는 [아래 재시험](#powervr에서--gpu-번들-재시험)에 있습니다.
 * **GPU가 이기는 곳은 prefill:** 두 기기 모두 GPU가 첫 토큰까지 더 빠르고 prefill이 2~4배 빨랐지만, decode(토큰 생성)는 Pixel에서 CPU보다 느렸고 Fold4에서는 같았습니다. 긴 입력을 요약하는 앱이면 GPU, 짧은 입력에 긴 답이면 CPU가 나을 수 있습니다.
 * **NPU:** 두 기기 모두 예외 없이 끝났고 CPU와 같은 텍스트를 더 느리게 냈습니다. Tensor G5용으로 컴파일된 Gemma 4 파일을 쓰지 않았으므로 NPU에서 돈 것은 아닐 가능성이 크지만, 이번 로그로는 확인하지 못했습니다.
 * 프롬프트 4개, 프롬프트당 최대 64토큰의 짧은 측정입니다. 발열 관리는 하지 않았습니다.
+
+### PowerVR에서 `-gpu` 번들 재시험
+
+GPU 전용 파일 `gemma-4-E2B-it-gpu.litertlm`(2,340,870,772 bytes, SHA-256 `d3cfec6ae2e0…`)은 PowerVR GPU 두 세대에서 **예외 없이 깨진 글자**를 냈습니다. LiteRT-LM `0.20.0`, 2026-11-28, `litert-community/gemma-4-E2B-it-litert-lm` 리비전 `2e12bfd`. 같은 내용을 [google-ai-edge/LiteRT-LM#3879에 댓글](https://github.com/google-ai-edge/LiteRT-LM/issues/3879#issuecomment-7245843398)로 보고했습니다.
+
+| | Pixel 10 Pro XL | Pixel 11 Pro XL | Galaxy Z Fold4 (대조) |
+| :--- | :--- | :--- | :--- |
+| 칩 · GPU | Tensor G5 · PowerVR D-Series DXT-48-1536 | Tensor G6 · PowerVR C-Series CXTP-48-1536 | Snapdragon 8+ Gen 1 · Adreno 730 |
+| GPU 드라이버 | `25.3@6908880` (GLES 문자열) | `26.1@6967606` (Vulkan `driverInfo`) | 기록 안 함 |
+| OS | Android 17 `CP3A.261005.005` | Android 17 `CP4A.261105.040.D1` | Android 16 |
+| `-gpu` 파일 · 기본(FP16) | **`DEGENERATE_OUTPUT` 0/4** | **`DEGENERATE_OUTPUT` 0/4** | 답 4/4 |
+| `-gpu` 파일 · FP32 | **`DEGENERATE_OUTPUT` 0/4** | **`DEGENERATE_OUTPUT` 0/4** | 답 4/4 |
+| 일반 파일 · GPU 기본·FP32 (대조) | 답 4/4 · 4/4 | 답 4/4 · 4/4 | GPU 기본 4/4 (IrModel 켬·벤치마크 끔), FP32는 안 돌림 |
+
+* **`-gpu` 파일은 CPU 기준선이 없습니다.** `Backend.CPU()`는 `tf_lite_prefill_decode not found in the model`로 초기화에 실패합니다. 그래서 정상인 Fold4도 상태는 `NO_BASELINE`이고, 답 검사로 판단합니다. 네이티브 로그상 실행기는 `LlmGpuArtisanExecutor`(`GPU_ARTISAN`)입니다.
+* **FP16 출력은 두 Pixel에서 글자까지 같았습니다**(G5 10회, G6 5회가 모두 하나의 출력). G5에서 `0.19.1`로 받은 출력과도 같습니다. 예: 소수 질문에 ` черный Nagataहेर HungaryЦенаURU …`.
+* **FP32도 우회책이 아닙니다.** 기기마다 매번 같은 깨진 출력이 나왔지만(G5 8회, G6 2회), 두 기기의 출력은 서로 달랐습니다.
+* **`gpuUseIrModel` 켬**(G5, 두 정밀도): 출력이 끈 것과 같았습니다. 이 실행기가 값을 읽는지는 로그에서 확인하지 못했습니다.
+
+**FP32 멈춤은 실행 순서에 따라 생겼습니다** (`-gpu` 파일, 한 앱 프로세스):
+
+| 순서 | Pixel 10 Pro XL | Pixel 11 Pro XL |
+| :--- | :--- | :--- |
+| 기본 엔진을 닫고 **바로**(약 0.3~0.4초 뒤) FP32 엔진 | **3/3 `TIMED_OUT`** | **3/3 `TIMED_OUT`** |
+| 같은 순서, 약 4.5~7초 뒤 (별도 실행) | 2/2 완료 (깨진 출력) | 1/1 완료 (깨진 출력) |
+| 새 프로세스에서 FP32 엔진 먼저 | 5/5 완료 (깨진 출력) | 1/1 완료 (깨진 출력) |
+
+* 멈춘 실행은 `initialize()`까지 끝난 뒤 워밍업의 첫 토큰이 30초 안에 오지 않았습니다. G5의 3회 중 1회는 벤치마크를 끈 상태였습니다. Fold4는 같은 순서를 한 번 돌려 멈추지 않았습니다.
+* **원인은 분리하지 못했습니다.** 간격이 긴 실행은 앱을 한 번 더 실행한 것이라, 간격 말고도 그 사이에 (실패하는) CPU 엔진 생성이 한 번 더 있습니다. 처음에는 "FP32에서 멈춘다"고 봤지만, FP32만 돌리면 멈추지 않았습니다.
+* **조건:** 실행마다 컴파일 캐시를 비웠고, 첫 토큰 제한 30초·그 밖의 단계 60초, 워밍업 0~1회였습니다. 시험 뒤 두 Pixel 모두 발열 상태가 1이어서 이번 속도 수치는 싣지 않습니다.
+* **지금의 우회책:** PowerVR 기기에서는 일반 파일 `gemma-4-E2B-it.litertlm`을 씁니다.
+
+한 실행 안의 순서는 이렇게 다시 돌립니다 (각 조합 전에 `am force-stop`):
+
+```bash
+adb shell am start -n io.github.kakasolg.truthprobe/.MainActivity \
+  --es model_path /data/local/tmp/gemma-4-E2B-it-gpu.litertlm --es kind llm \
+  --es stages gpu_default,gpu_fp32 --ez fresh_cache true \
+  --ei first_token_timeout_s 30 --ei generation_timeout_s 60 --ez auto_run true
+```
+
+"별도 실행"은 같은 명령을 `stages gpu_default`로 돌려 `SAVED:`가 찍힌 뒤, 앱을 끄지 않고 `stages`만 `gpu_fp32`로 바꿔 다시 보낸 것입니다.
 
 ## NPU 전용 모델 파일 검증 (CPU 기준선 모델)
 
